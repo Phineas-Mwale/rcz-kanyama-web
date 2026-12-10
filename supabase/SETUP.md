@@ -20,9 +20,15 @@ For a brand-new project:
 5. Select **Run**.
 6. Run [`add_media_history_notice_reads.sql`](./add_media_history_notice_reads.sql)
    the same way.
+7. Run [`add_guest_sessions.sql`](./add_guest_sessions.sql) the same way.
+8. Run [`protect_member_registration.sql`](./protect_member_registration.sql)
+   the same way.
 
-For the existing live project, run only
-[`add_media_history_notice_reads.sql`](./add_media_history_notice_reads.sql).
+For the existing live project, run these scripts in order:
+
+1. [`add_media_history_notice_reads.sql`](./add_media_history_notice_reads.sql)
+2. [`add_guest_sessions.sql`](./add_guest_sessions.sql)
+3. [`protect_member_registration.sql`](./protect_member_registration.sql)
 The original Media Team / congregation-history migration reported as applied,
 but the live API returned `PGRST205` for `media_team_accounts`,
 `church_history_entries` and `church_history_photos`. The corrective script is
@@ -38,6 +44,42 @@ The base script creates the member list, sermon list, notices, Secretariat
 access table, and the public `notice-photos` storage bucket. Notice photos are
 uploaded with an expiry timestamp and the Secretariat dashboard removes expired
 files when it is opened.
+
+The guest migration creates a private `guest_sessions` table separate from
+`members`; guests are never inserted into the congregation member list. It also
+keeps the existing app/schema section codes compatible. Run it before enabling
+guest entry in a deployment.
+Enable anonymous sign-in under **Authentication > Sign In / Providers** in the
+Supabase dashboard; guest entry uses a Supabase anonymous auth identity.
+
+The member-registration migration prevents direct client table writes and
+blocks a new device from creating an exact duplicate name/phone/section record.
+It deliberately does not auto-merge or transfer an existing membership: those
+matches require Secretariat verification because this app does not verify phone
+ownership. Before reconciliation, review possible duplicates manually:
+
+```sql
+select
+  lower(btrim(name)) as normalized_name,
+  regexp_replace(coalesce(phone, ''), '[^0-9]', '', 'g') as normalized_phone,
+  section,
+  count(*) as record_count,
+  array_agg(device_id order by registered_at) as device_ids
+from public.members
+group by 1, 2, 3
+having count(*) > 1
+order by record_count desc, normalized_name;
+```
+
+Do not merge records solely from this query; verify each person with the
+Secretariat first.
+
+Automatic Bible downloads use the `bibles` Storage bucket and its `catalog.json`
+file. The catalog should contain only supported translations with a package path
+and SHA-256 digest; the app ignores incomplete or unavailable entries. Keep the
+World English Bible, King James Version, American Standard Version and AllBible
+packages there if they are intended for users to download. Automatic-download
+and Wi-Fi preferences are available at **More > Media Preferences**.
 
 ## Secretariat approval
 

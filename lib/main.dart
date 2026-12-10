@@ -40,6 +40,7 @@ const _sections = [
   'B3',
   'C1',
   'C2',
+  'C3',
   'D1',
   'D2',
   'D3',
@@ -76,14 +77,22 @@ class _RczKanyamaAppState extends State<RczKanyamaApp> {
   late String? _name = widget.preferences.getString('member_name');
   late String? _section = widget.preferences.getString('member_section');
   late String? _phone = widget.preferences.getString('member_phone');
+  late bool _isGuest = widget.preferences.getBool('is_guest') ?? false;
+  bool _registeringAsMember = false;
+  bool _showFirstWelcome = false;
 
-  bool get _hasProfile => _name != null && _section != null && _phone != null;
+  bool get _hasProfile =>
+      !_isGuest && _name != null && _section != null && _phone != null;
 
   @override
   void initState() {
     super.initState();
     if (_hasProfile) {
       unawaited(_syncMember(_name!, _phone!, _section!));
+    }
+    if (_isGuest &&
+        !(widget.preferences.getBool('first_welcome_seen') ?? false)) {
+      _showFirstWelcome = true;
     }
     unawaited(_prepareBibleDownloads());
   }
@@ -101,19 +110,78 @@ class _RczKanyamaAppState extends State<RczKanyamaApp> {
   }
 
   Future<void> _saveProfile(String name, String phone, String section) async {
+    final isFirstRegistration = !_hasProfile && !_isGuest;
     // Save to the device only after Supabase confirms the profile update.
     await _syncMember(name, phone, section, throwOnFailure: true);
 
     await widget.preferences.setString('member_name', name);
     await widget.preferences.setString('member_phone', phone);
     await widget.preferences.setString('member_section', section);
+    await widget.preferences.remove('is_guest');
+    if (_isGuest) {
+      final userId = Supabase.instance.client.auth.currentUser?.id;
+      if (userId != null) {
+        try {
+          await Supabase.instance.client
+              .from('guest_sessions')
+              .update({
+                'converted_at': DateTime.now().toUtc().toIso8601String(),
+              })
+              .eq('user_id', userId);
+        } catch (error) {
+          debugPrint('Guest session conversion could not be recorded: $error');
+        }
+      }
+    }
 
     if (!mounted) return;
     setState(() {
       _name = name;
       _phone = phone;
       _section = section;
+      _isGuest = false;
+      _registeringAsMember = false;
+      _showFirstWelcome =
+          isFirstRegistration &&
+          !(widget.preferences.getBool('first_welcome_seen') ?? false);
     });
+  }
+
+  Future<void> _enterGuest() async {
+    final client = Supabase.instance.client;
+    if (client.auth.currentSession == null) {
+      await client.auth.signInAnonymously();
+    }
+    final userId = client.auth.currentUser?.id;
+    if (userId == null) {
+      throw StateError('A guest session could not be created.');
+    }
+    await client
+        .from('guest_sessions')
+        .upsert(
+          {'user_id': userId},
+          onConflict: 'user_id',
+          ignoreDuplicates: true,
+        );
+    await widget.preferences.setBool('is_guest', true);
+    if (!mounted) return;
+    setState(() {
+      _isGuest = true;
+      _name = 'Guest';
+      _phone = null;
+      _section = null;
+      _showFirstWelcome =
+          !(widget.preferences.getBool('first_welcome_seen') ?? false);
+    });
+  }
+
+  void _startMemberRegistration() {
+    setState(() => _registeringAsMember = true);
+  }
+
+  Future<void> _completeFirstWelcome() async {
+    await widget.preferences.setBool('first_welcome_seen', true);
+    if (mounted) setState(() => _showFirstWelcome = false);
   }
 
   Future<void> _syncMember(
@@ -190,27 +258,38 @@ class _RczKanyamaAppState extends State<RczKanyamaApp> {
             .copyWith(textScaler: TextScaler.linear(_textScale)),
         child: child!,
       ),
-      home: _hasProfile
+      home: _showFirstWelcome
+          ? _FirstWelcomePage(onContinue: _completeFirstWelcome)
+          : _registeringAsMember
+          ? OnboardingScreen(onComplete: _saveProfile, onGuest: _enterGuest)
+          : _hasProfile || _isGuest
           ? MainShell(
-              name: _name!,
-              section: _section!,
-              phone: _phone!,
+              name: _isGuest ? 'Guest' : _name!,
+              section: _isGuest ? '' : _section!,
+              phone: _isGuest ? '' : _phone!,
+              isGuest: _isGuest,
               onSaveProfile: _saveProfile,
+              onBecomeMember: _startMemberRegistration,
               preferences: widget.preferences,
               isDark: _isDark,
               onToggleTheme: _toggleTheme,
               onTextScaleChanged: _setTextScale,
             )
-          : OnboardingScreen(onComplete: _saveProfile),
+          : OnboardingScreen(onComplete: _saveProfile, onGuest: _enterGuest),
     );
   }
 }
 
 class OnboardingScreen extends StatefulWidget {
-  const OnboardingScreen({required this.onComplete, super.key});
+  const OnboardingScreen({
+    required this.onComplete,
+    required this.onGuest,
+    super.key,
+  });
 
   final Future<void> Function(String name, String phone, String section)
   onComplete;
+  final Future<void> Function() onGuest;
 
   @override
   State<OnboardingScreen> createState() => _OnboardingScreenState();
@@ -222,6 +301,23 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
   String? _section;
   int _step = 0;
   bool _saving = false;
+
+  Future<void> _continueAsGuest() async {
+    if (_saving) return;
+    setState(() => _saving = true);
+    try {
+      await widget.onGuest();
+    } catch (error) {
+      debugPrint('Guest session could not be started: $error');
+      if (mounted) {
+        _showMessage(
+          'Guest access could not be started. Please check your connection and try again.',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
 
   @override
   void dispose() {
@@ -257,7 +353,10 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
         debugPrint('Initial member profile could not be saved: $error');
         if (mounted) {
           _showMessage(
-            'We could not save your details. Please check your connection and try again.',
+            error is PostgrestException &&
+                    error.message.contains('POSSIBLE_EXISTING_MEMBER')
+                ? 'A possible existing member record needs verification. Please contact the Secretariat before registering again.'
+                : 'We could not save your details. Please check your connection and try again.',
           );
         }
       } finally {
@@ -580,6 +679,12 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                           ),
                         ],
                       ),
+                      const SizedBox(height: 8),
+                      TextButton.icon(
+                        onPressed: _saving ? null : _continueAsGuest,
+                        icon: const Icon(Icons.person_outline_rounded),
+                        label: const Text('Continue as a guest'),
+                      ),
                     ],
                   ),
                 ),
@@ -592,12 +697,107 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
   }
 }
 
+class _FirstWelcomePage extends StatelessWidget {
+  const _FirstWelcomePage({required this.onContinue});
+
+  final Future<void> Function() onContinue;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: AppColors.navy,
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(28),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 520),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 104,
+                    height: 104,
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(28),
+                    ),
+                    child: Image.asset('assets/logo_color.png'),
+                  ),
+                  const SizedBox(height: 32),
+                  const Text(
+                    'WELCOME TO',
+                    style: TextStyle(
+                      color: AppColors.gold,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 3,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  const Text(
+                    'RCZ Kanyama',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 34,
+                      fontWeight: FontWeight.w800,
+                      height: 1.15,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  const Text(
+                    "Kuunika M'mdima — Your church, close at hand.",
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      color: AppColors.gold,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                      height: 1.5,
+                    ),
+                  ),
+                  const SizedBox(height: 18),
+                  Text(
+                    'We are glad you are here. Find worship resources, church news, hymns and messages wherever you go.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      color: Colors.white.withValues(alpha: .82),
+                      fontSize: 15,
+                      height: 1.6,
+                    ),
+                  ),
+                  const SizedBox(height: 32),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton(
+                      onPressed: onContinue,
+                      style: FilledButton.styleFrom(
+                        backgroundColor: AppColors.gold,
+                        foregroundColor: AppColors.navy,
+                        padding: const EdgeInsets.symmetric(vertical: 16),
+                      ),
+                      child: const Text('Continue to the app'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class MainShell extends StatefulWidget {
   const MainShell({
     required this.name,
     required this.section,
     required this.phone,
+    required this.isGuest,
     required this.onSaveProfile,
+    required this.onBecomeMember,
     required this.preferences,
     required this.isDark,
     required this.onToggleTheme,
@@ -608,8 +808,10 @@ class MainShell extends StatefulWidget {
   final String name;
   final String section;
   final String phone;
+  final bool isGuest;
   final Future<void> Function(String name, String phone, String section)
   onSaveProfile;
+  final VoidCallback onBecomeMember;
   final SharedPreferences preferences;
   final bool isDark;
   final VoidCallback onToggleTheme;
@@ -704,7 +906,9 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         name: widget.name,
         section: widget.section,
         phone: widget.phone,
+        isGuest: widget.isGuest,
         onSaveProfile: widget.onSaveProfile,
+        onBecomeMember: widget.onBecomeMember,
         isDark: widget.isDark,
         preferences: widget.preferences,
         onToggleTheme: widget.onToggleTheme,
@@ -1028,10 +1232,11 @@ class _HomePageState extends State<HomePage> {
                 spacing: 8,
                 runSpacing: 8,
                 children: [
-                  _MetaPill(
-                    icon: Icons.groups_2_outlined,
-                    label: 'Section ${widget.section}',
-                  ),
+                  if (widget.section.isNotEmpty)
+                    _MetaPill(
+                      icon: Icons.groups_2_outlined,
+                      label: 'Section ${widget.section}',
+                    ),
                   const _MetaPill(
                     icon: Icons.location_on_outlined,
                     label: 'Kanyama',
@@ -1272,6 +1477,7 @@ class _SermonsPageState extends State<SermonsPage> {
   Timer? _refreshTimer;
 
   final Set<String> _favourites = {};
+  final Set<String> _unavailableVideoIds = {};
   List<SermonVideo> _videos = const [];
   int _selectedVideo = 0;
   bool _loading = false;
@@ -1318,8 +1524,7 @@ class _SermonsPageState extends State<SermonsPage> {
         enableJavaScript: true,
         playsInline: false,
         origin: null,
-        userAgent:
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
       ),
     );
     _playerSubscription = controller.stream.listen(_onPlayerValue);
@@ -1338,8 +1543,10 @@ class _SermonsPageState extends State<SermonsPage> {
     }
     if (hasError) {
       if (kDebugMode) {
-        debugPrint('[SERMON_PLAYER] state=$state error=${value.error} '
-            '(code ${value.error.code})');
+        debugPrint(
+          '[SERMON_PLAYER] state=$state error=${value.error} '
+          '(code ${value.error.code})',
+        );
       }
       _failureTimer?.cancel();
       _failureTimer = Timer(const Duration(seconds: 4), () {
@@ -1353,6 +1560,12 @@ class _SermonsPageState extends State<SermonsPage> {
         setState(() {
           _playerFailed = true;
           _failureCode = latest.error.code;
+          if (latest.error.code == 100 ||
+              latest.error.code == 101 ||
+              latest.error.code == 150) {
+            final videoId = _current?.id;
+            if (videoId != null) _unavailableVideoIds.add(videoId);
+          }
         });
       });
     }
@@ -1538,8 +1751,11 @@ class _SermonsPageState extends State<SermonsPage> {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const Icon(Icons.play_disabled_rounded,
-                        color: Colors.white70, size: 32),
+                    const Icon(
+                      Icons.play_disabled_rounded,
+                      color: Colors.white70,
+                      size: 32,
+                    ),
                     const SizedBox(height: 8),
                     Text(
                       _failureMessage,
@@ -1593,13 +1809,16 @@ class _SermonsPageState extends State<SermonsPage> {
         .asMap()
         .entries
         .where(
-          (entry) => !_showSavedOnly || _favourites.contains(entry.value.id),
+          (entry) =>
+              !_unavailableVideoIds.contains(entry.value.id) &&
+              (!_showSavedOnly || _favourites.contains(entry.value.id)),
         )
         .toList();
     final nowPlayingTitle = _current?.title ?? 'Sermons from RCZ Kanyama';
     return AppPage(
       title: 'Sermons',
       subtitle: 'Mauthenga a moyo • Watch and grow in the Word',
+      maxWidth: 1400,
       actions: [
         IconButton(
           tooltip: 'Refresh sermons',
@@ -1607,149 +1826,168 @@ class _SermonsPageState extends State<SermonsPage> {
           icon: const Icon(Icons.refresh_rounded),
         ),
       ],
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 20),
-            child: Card(
-              clipBehavior: Clip.antiAlias,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  _buildPlayerArea(player),
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Container(
-                              width: 6,
-                              height: 6,
-                              decoration: BoxDecoration(
-                                color: colors.secondary,
-                                shape: BoxShape.circle,
-                              ),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final playerCard = Card(
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _buildPlayerArea(player),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Container(
+                            width: 6,
+                            height: 6,
+                            decoration: BoxDecoration(
+                              color: colors.secondary,
+                              shape: BoxShape.circle,
                             ),
-                            const SizedBox(width: 7),
-                            Text(
-                              _videos.isEmpty ? 'SERMON LIBRARY' : 'NOW PLAYING',
-                              style: Theme.of(context).textTheme.labelSmall
-                                  ?.copyWith(
-                                    color: colors.secondary,
-                                    letterSpacing: 1.6,
-                                  ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 8),
-                        Text(
-                          nowPlayingTitle,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.titleMedium,
-                        ),
-                        if (_loading) ...[
-                          const SizedBox(height: 12),
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(99),
-                            child: const LinearProgressIndicator(minHeight: 3),
+                          ),
+                          const SizedBox(width: 7),
+                          Text(
+                            _videos.isEmpty ? 'SERMON LIBRARY' : 'NOW PLAYING',
+                            style: Theme.of(context).textTheme.labelSmall
+                                ?.copyWith(
+                                  color: colors.secondary,
+                                  letterSpacing: 1.6,
+                                ),
                           ),
                         ],
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          Expanded(
-            child: RefreshIndicator(
-              onRefresh: () => _refreshSermons(showMessage: false),
-              child: ListView(
-                physics: const AlwaysScrollableScrollPhysics(
-                  parent: BouncingScrollPhysics(),
-                ),
-                padding: const EdgeInsets.fromLTRB(20, 20, 20, 28),
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'Latest messages',
-                              style: Theme.of(context).textTheme.titleLarge,
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              _showSavedOnly
-                                  ? '${_favourites.length} saved '
-                                        '${_favourites.length == 1 ? 'sermon' : 'sermons'}'
-                                  : '${_videos.length} available to watch',
-                              style: Theme.of(context).textTheme.bodySmall
-                                  ?.copyWith(color: colors.onSurfaceVariant),
-                            ),
-                          ],
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        nowPlayingTitle,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                      if (_loading) ...[
+                        const SizedBox(height: 12),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(99),
+                          child: const LinearProgressIndicator(minHeight: 3),
                         ),
-                      ),
-                      _FilterToggle(
-                        icon: _showSavedOnly
-                            ? Icons.bookmark_rounded
-                            : Icons.bookmark_border_rounded,
-                        label: 'Saved',
-                        selected: _showSavedOnly,
-                        onTap: () =>
-                            setState(() => _showSavedOnly = !_showSavedOnly),
-                      ),
+                      ],
                     ],
                   ),
-                  const SizedBox(height: 14),
-                  if (visible.isEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 40),
-                      child: _EmptyState(
-                        icon: _showSavedOnly
-                            ? Icons.bookmark_border_rounded
-                            : Icons.play_circle_outline_rounded,
-                        title: _showSavedOnly
-                            ? 'No saved sermons'
-                            : 'Sermons will appear here',
-                        message: _showSavedOnly
-                            ? 'Tap the bookmark on a sermon to keep it close.'
-                            : 'Connect to the internet to load the latest messages.',
-                      ),
-                    )
-                  else
-                    ...visible.map((entry) {
-                      final index = entry.key;
-                      final video = entry.value;
-                      return Padding(
-                        padding: const EdgeInsets.only(bottom: 10),
-                        child: _SermonTile(
-                          video: video,
-                          isPlaying: index == _selectedVideo,
-                          saved: _favourites.contains(video.id),
-                          onTap: () {
-                            if (index == _selectedVideo && !_playerFailed) {
-                              return;
-                            }
-                            setState(() => _selectedVideo = index);
-                            _showVideo(video, autoPlay: true);
-                          },
-                          onToggleSaved: () => _toggleFavourite(video.id),
-                          onShare: () => _shareVideo(video),
-                        ),
-                      );
-                    }),
-                ],
-              ),
+                ),
+              ],
             ),
-          ),
-        ],
+          );
+          final sermonList = RefreshIndicator(
+            onRefresh: () => _refreshSermons(showMessage: false),
+            child: ListView(
+              physics: const AlwaysScrollableScrollPhysics(
+                parent: BouncingScrollPhysics(),
+              ),
+              padding: const EdgeInsets.fromLTRB(20, 20, 20, 28),
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Latest messages',
+                            style: Theme.of(context).textTheme.titleLarge,
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            _showSavedOnly
+                                ? '${_favourites.length} saved '
+                                      '${_favourites.length == 1 ? 'sermon' : 'sermons'}'
+                                : '${_videos.length} available to watch',
+                            style: Theme.of(context).textTheme.bodySmall
+                                ?.copyWith(color: colors.onSurfaceVariant),
+                          ),
+                        ],
+                      ),
+                    ),
+                    _FilterToggle(
+                      icon: _showSavedOnly
+                          ? Icons.bookmark_rounded
+                          : Icons.bookmark_border_rounded,
+                      label: 'Saved',
+                      selected: _showSavedOnly,
+                      onTap: () =>
+                          setState(() => _showSavedOnly = !_showSavedOnly),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                if (visible.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 40),
+                    child: _EmptyState(
+                      icon: _showSavedOnly
+                          ? Icons.bookmark_border_rounded
+                          : Icons.play_circle_outline_rounded,
+                      title: _showSavedOnly
+                          ? 'No saved sermons'
+                          : 'Sermons will appear here',
+                      message: _showSavedOnly
+                          ? 'Tap the bookmark on a sermon to keep it close.'
+                          : 'Connect to the internet to load the latest messages.',
+                    ),
+                  )
+                else
+                  ...visible.map((entry) {
+                    final index = entry.key;
+                    final video = entry.value;
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: _SermonTile(
+                        video: video,
+                        isPlaying: index == _selectedVideo,
+                        saved: _favourites.contains(video.id),
+                        onTap: () {
+                          if (index == _selectedVideo && !_playerFailed) {
+                            return;
+                          }
+                          setState(() => _selectedVideo = index);
+                          _showVideo(video, autoPlay: true);
+                        },
+                        onToggleSaved: () => _toggleFavourite(video.id),
+                        onShare: () => _shareVideo(video),
+                      ),
+                    );
+                  }),
+              ],
+            ),
+          );
+          if (constraints.maxWidth >= 760) {
+            return Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  flex: 6,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 0, 8, 0),
+                    child: playerCard,
+                  ),
+                ),
+                Expanded(flex: 5, child: sermonList),
+              ],
+            );
+          }
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 20),
+                child: playerCard,
+              ),
+              Expanded(child: sermonList),
+            ],
+          );
+        },
       ),
     );
   }
@@ -2100,14 +2338,17 @@ class _MiniIconButton extends StatelessWidget {
   }
 }
 
-Map<int, String> _decodeBook(String raw) {
-  final decoded = jsonDecode(raw) as Map<String, dynamic>;
-  final entries = decoded['hymns'] as List<dynamic>;
-  final result = <int, String>{};
+Map<int, _HymnEntry> _decodeBook(String raw) {
+  final decoded = jsonDecode(raw);
+  final entries = decoded is List<dynamic>
+      ? decoded
+      : (decoded as Map<String, dynamic>)['hymns'] as List<dynamic>;
+  final result = <int, _HymnEntry>{};
   for (final rawEntry in entries) {
     final entry = rawEntry as Map<String, dynamic>;
     final number = entry['number'] as int;
     final stanzas = entry['stanzas'];
+    late final String lyrics;
     if (stanzas is List) {
       final lines = <String>[];
       for (final rawStanza in stanzas) {
@@ -2124,12 +2365,23 @@ Map<int, String> _decodeBook(String raw) {
         }
         lines.add('');
       }
-      result[number] = lines.join('\n').trim();
+      lyrics = lines.join('\n').trim();
     } else {
-      result[number] = (entry['text'] ?? entry['lyrics'] ?? '').toString();
+      lyrics = (entry['text'] ?? entry['lyrics'] ?? '').toString();
     }
+    result[number] = _HymnEntry(
+      title: (entry['title'] ?? '').toString().trim(),
+      lyrics: lyrics,
+    );
   }
   return result;
+}
+
+class _HymnEntry {
+  const _HymnEntry({required this.title, required this.lyrics});
+
+  final String title;
+  final String lyrics;
 }
 
 String _cleanLyrics(String lyrics) {
@@ -2200,7 +2452,7 @@ class _HymnsPageState extends State<HymnsPage> {
   Future<List<Hymn>> _loadHymns() async {
     final books = await Future.wait([
       rootBundle.loadString('assets/chichewa_hymns.json'),
-      rootBundle.loadString('assets/english_hymns.json'),
+      rootBundle.loadString('assets/english_hymns_384_corrected.json'),
     ]);
     final chichewa = _decodeBook(books[0]);
     final english = _decodeBook(books[1]);
@@ -2209,8 +2461,14 @@ class _HymnsPageState extends State<HymnsPage> {
         .map(
           (number) => Hymn(
             number: number,
-            chichewaText: _cleanLyrics(chichewa[number] ?? ''),
-            englishText: _cleanLyrics(english[number] ?? ''),
+            chichewaTitle: chichewa[number]?.title.isNotEmpty == true
+                ? chichewa[number]!.title
+                : _hymnTitle(chichewa[number]?.lyrics ?? '', number),
+            englishTitle: english[number]?.title.isNotEmpty == true
+                ? english[number]!.title
+                : _hymnTitle(english[number]?.lyrics ?? '', number),
+            chichewaText: _cleanLyrics(chichewa[number]?.lyrics ?? ''),
+            englishText: _cleanLyrics(english[number]?.lyrics ?? ''),
           ),
         )
         .toList();
@@ -2472,6 +2730,7 @@ class _HymnsPageState extends State<HymnsPage> {
       MaterialPageRoute<void>(
         builder: (_) => HymnReaderPage(
           hymn: hymn,
+          title: _english ? hymn.englishTitle : hymn.chichewaTitle,
           lyrics: text,
           languageLabel: _english ? 'English edition' : 'Chichewa edition',
           isFavourite: _favourites.contains(hymn.number),
@@ -2498,6 +2757,7 @@ class _HymnsPageState extends State<HymnsPage> {
 class HymnReaderPage extends StatefulWidget {
   const HymnReaderPage({
     required this.hymn,
+    required this.title,
     required this.lyrics,
     required this.languageLabel,
     required this.isFavourite,
@@ -2507,6 +2767,7 @@ class HymnReaderPage extends StatefulWidget {
   });
 
   final Hymn hymn;
+  final String title;
   final String lyrics;
   final String languageLabel;
   final bool isFavourite;
@@ -2600,7 +2861,7 @@ class _HymnReaderPageState extends State<HymnReaderPage> {
             onPressed: () => SharePlus.instance.share(
               ShareParams(
                 text:
-                    '${_hymnTitle(widget.lyrics, widget.hymn.number)}\n\n${widget.lyrics}\n\nRCZ - Kanyama',
+                    '${widget.title.isEmpty ? _hymnTitle(widget.lyrics, widget.hymn.number) : widget.title}\n\n${widget.lyrics}\n\nRCZ - Kanyama',
               ),
             ),
             icon: const Icon(Icons.share_outlined),
@@ -2671,7 +2932,9 @@ class _HymnReaderPageState extends State<HymnReaderPage> {
                         ),
                         const SizedBox(height: 24),
                         Text(
-                          widget.lyrics.trim().isEmpty
+                          widget.title.isNotEmpty
+                              ? widget.title
+                              : widget.lyrics.trim().isEmpty
                               ? 'Hymn ${widget.hymn.number}'
                               : _hymnTitle(widget.lyrics, widget.hymn.number),
                           textAlign: TextAlign.center,
@@ -2741,16 +3004,17 @@ class _HymnReaderPageState extends State<HymnReaderPage> {
 class Hymn {
   const Hymn({
     required this.number,
+    required this.chichewaTitle,
+    required this.englishTitle,
     required this.chichewaText,
     required this.englishText,
   });
 
   final int number;
+  final String chichewaTitle;
+  final String englishTitle;
   final String chichewaText;
   final String englishText;
-
-  String get chichewaTitle => _hymnTitle(chichewaText, number);
-  String get englishTitle => _hymnTitle(englishText, number);
 }
 
 class NotesPage extends StatefulWidget {
@@ -4841,7 +5105,9 @@ class MorePage extends StatelessWidget {
     required this.name,
     required this.section,
     required this.phone,
+    required this.isGuest,
     required this.onSaveProfile,
+    required this.onBecomeMember,
     required this.isDark,
     required this.preferences,
     required this.onToggleTheme,
@@ -4852,8 +5118,10 @@ class MorePage extends StatelessWidget {
   final String name;
   final String section;
   final String phone;
+  final bool isGuest;
   final Future<void> Function(String name, String phone, String section)
   onSaveProfile;
+  final VoidCallback onBecomeMember;
   final bool isDark;
   final SharedPreferences preferences;
   final VoidCallback onToggleTheme;
@@ -4967,86 +5235,103 @@ class MorePage extends StatelessWidget {
         physics: const BouncingScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(20, 0, 20, 28),
         children: [
-          Card(
-            clipBehavior: Clip.antiAlias,
-            child: InkWell(
-              onTap: () => _editProfile(context),
-              child: Padding(
-                padding: const EdgeInsets.all(18),
-                child: Row(
-                  children: [
-                    Container(
-                      width: 54,
-                      height: 54,
-                      decoration: BoxDecoration(
-                        gradient: AppDecor.heroGradient(context),
-                        borderRadius: BorderRadius.circular(16),
-                        border: Border.all(
-                          color: colors.primary.withValues(alpha: .18),
-                        ),
-                      ),
-                      alignment: Alignment.center,
-                      child: Text(
-                        _nameInitials(name),
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.w800,
-                          fontSize: 17,
-                          letterSpacing: .5,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 14),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'MEMBER PROFILE',
-                            style: Theme.of(context).textTheme.labelSmall
-                                ?.copyWith(
-                                  color: colors.secondary,
-                                  letterSpacing: 1.5,
-                                  fontSize: 9,
-                                ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: Theme.of(context).textTheme.titleLarge,
-                          ),
-                          const SizedBox(height: 3),
-                          Text(
-                            'Section $section  •  $phone',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: Theme.of(context).textTheme.bodySmall
-                                ?.copyWith(color: colors.onSurfaceVariant),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Container(
-                      width: 36,
-                      height: 36,
-                      decoration: BoxDecoration(
-                        color: colors.surfaceContainerHigh,
-                        borderRadius: BorderRadius.circular(11),
-                      ),
-                      child: Icon(
-                        Icons.edit_outlined,
-                        size: 18,
-                        color: colors.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
+          if (isGuest)
+            Card(
+              child: ListTile(
+                leading: const CircleAvatar(
+                  child: Icon(Icons.person_outline_rounded),
+                ),
+                title: const Text('Guest access'),
+                subtitle: const Text(
+                  'You are browsing without registering as a congregation member.',
+                ),
+                trailing: TextButton(
+                  onPressed: onBecomeMember,
+                  child: const Text('Register'),
                 ),
               ),
             ),
-          ),
+          if (!isGuest)
+            Card(
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                onTap: () => _editProfile(context),
+                child: Padding(
+                  padding: const EdgeInsets.all(18),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 54,
+                        height: 54,
+                        decoration: BoxDecoration(
+                          gradient: AppDecor.heroGradient(context),
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(
+                            color: colors.primary.withValues(alpha: .18),
+                          ),
+                        ),
+                        alignment: Alignment.center,
+                        child: Text(
+                          _nameInitials(name),
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w800,
+                            fontSize: 17,
+                            letterSpacing: .5,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'MEMBER PROFILE',
+                              style: Theme.of(context).textTheme.labelSmall
+                                  ?.copyWith(
+                                    color: colors.secondary,
+                                    letterSpacing: 1.5,
+                                    fontSize: 9,
+                                  ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context).textTheme.titleLarge,
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              'Section $section  •  $phone',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context).textTheme.bodySmall
+                                  ?.copyWith(color: colors.onSurfaceVariant),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Container(
+                        width: 36,
+                        height: 36,
+                        decoration: BoxDecoration(
+                          color: colors.surfaceContainerHigh,
+                          borderRadius: BorderRadius.circular(11),
+                        ),
+                        child: Icon(
+                          Icons.edit_outlined,
+                          size: 18,
+                          color: colors.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
           const SizedBox(height: 24),
           const _SettingsLabel('FAITH & COMMUNITY'),
           const SizedBox(height: 9),
@@ -5151,6 +5436,17 @@ class MorePage extends StatelessWidget {
                   title: 'Reading size',
                   subtitle: 'Adjust text size throughout the app',
                   onTap: () => _changeTextSize(context),
+                ),
+                const _SettingsDivider(),
+                _SettingsTile(
+                  icon: Icons.perm_media_outlined,
+                  title: 'Media Preferences',
+                  subtitle: 'Manage automatic Bible downloads and data use',
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => const BibleMediaPreferencesPage(),
+                    ),
+                  ),
                 ),
                 const _SettingsDivider(),
                 _SettingsTile(
@@ -5948,6 +6244,7 @@ class AppPage extends StatelessWidget {
     required this.subtitle,
     required this.child,
     this.actions = const [],
+    this.maxWidth = 860,
     super.key,
   });
 
@@ -5955,6 +6252,7 @@ class AppPage extends StatelessWidget {
   final String subtitle;
   final Widget child;
   final List<Widget> actions;
+  final double maxWidth;
 
   @override
   Widget build(BuildContext context) {
@@ -5966,7 +6264,7 @@ class AppPage extends StatelessWidget {
         children: [
           Center(
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 860),
+              constraints: BoxConstraints(maxWidth: maxWidth),
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(20, 20, 20, 16),
                 child: Row(
@@ -6020,7 +6318,7 @@ class AppPage extends StatelessWidget {
           Expanded(
             child: Center(
               child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 860),
+                constraints: BoxConstraints(maxWidth: maxWidth),
                 child: child,
               ),
             ),
@@ -7006,7 +7304,6 @@ class _EmptyState extends StatelessWidget {
   }
 }
 
-
 class _OwnerAdminTile extends StatefulWidget {
   const _OwnerAdminTile();
 
@@ -7070,7 +7367,6 @@ class _OwnerAdminTileState extends State<_OwnerAdminTile> {
     );
   }
 }
-
 
 class _AndroidEmbedPlayer extends StatefulWidget {
   const _AndroidEmbedPlayer({required this.videoId});
@@ -7163,5 +7459,3 @@ class _AndroidEmbedPlayerState extends State<_AndroidEmbedPlayer> {
     return WebViewWidget(controller: c);
   }
 }
-
-

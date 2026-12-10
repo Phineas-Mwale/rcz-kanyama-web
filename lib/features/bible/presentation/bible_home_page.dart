@@ -270,7 +270,9 @@ class _BibleLibraryViewState extends State<_BibleLibraryView> {
     // Refresh the online catalogue separately. If the device is offline,
     // keep the locally installed translations visible and usable.
     try {
-      final onlineTranslations = await widget.service.catalog.fetchCatalog();
+      final onlineTranslations = (await widget.service.catalog.fetchCatalog())
+          .where((translation) => translation.isAvailable)
+          .toList(growable: false);
       if (!mounted) return;
       final merged = <String, BibleCatalogTranslation>{
         for (final translation in _translations) translation.id: translation,
@@ -439,6 +441,7 @@ class _BibleLibraryViewState extends State<_BibleLibraryView> {
                   _BibleDownloadCard(
                     manager: _downloads!,
                     onRetry: () => unawaited(_downloads!.retryFailed()),
+                    showPreferences: false,
                   ),
                 ],
                 const SizedBox(height: 22),
@@ -591,6 +594,96 @@ class _EmptyBibleLibraryCard extends StatelessWidget {
   }
 }
 
+class BibleMediaPreferencesPage extends StatefulWidget {
+  const BibleMediaPreferencesPage({super.key});
+
+  @override
+  State<BibleMediaPreferencesPage> createState() =>
+      _BibleMediaPreferencesPageState();
+}
+
+class _BibleMediaPreferencesPageState extends State<BibleMediaPreferencesPage> {
+  BibleDownloadManager? _manager;
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_loadManager());
+  }
+
+  @override
+  void dispose() {
+    _manager?.removeListener(_onManagerChanged);
+    super.dispose();
+  }
+
+  Future<void> _loadManager() async {
+    try {
+      final preferences = await SharedPreferences.getInstance();
+      final manager = await BibleDownloadManager.create(
+        client: Supabase.instance.client,
+        preferences: preferences,
+      );
+      if (!mounted) return;
+      manager.addListener(_onManagerChanged);
+      setState(() {
+        _manager = manager;
+        _loading = false;
+      });
+      unawaited(manager.startIfNeeded());
+    } catch (error) {
+      debugPrint('Media preferences could not load: $error');
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  void _retryLoad() => unawaited(_loadManager());
+
+  void _onManagerChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Media Preferences')),
+      body: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 720),
+          child: ListView(
+            padding: const EdgeInsets.all(20),
+            children: [
+              Text(
+                'Manage automatic Bible downloads and mobile-data use.',
+                style: Theme.of(context).textTheme.bodyMedium,
+              ),
+              const SizedBox(height: 16),
+              if (_manager != null)
+                _BibleDownloadCard(
+                  manager: _manager!,
+                  onRetry: () => unawaited(_manager!.retryFailed()),
+                )
+              else if (_loading)
+                const Center(
+                  child: Padding(
+                    padding: EdgeInsets.all(24),
+                    child: CircularProgressIndicator(),
+                  ),
+                )
+              else
+                _ErrorCard(
+                  message: 'Media preferences could not be loaded. Reopen this page to try again.',
+                  onRetry: _retryLoad,
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _BibleHeroCard extends StatelessWidget {
   const _BibleHeroCard({required this.installedCount});
   final int installedCount;
@@ -695,10 +788,15 @@ class _BibleHeroCard extends StatelessWidget {
 }
 
 class _BibleDownloadCard extends StatelessWidget {
-  const _BibleDownloadCard({required this.manager, required this.onRetry});
+  const _BibleDownloadCard({
+    required this.manager,
+    required this.onRetry,
+    this.showPreferences = true,
+  });
 
   final BibleDownloadManager manager;
   final VoidCallback onRetry;
+  final bool showPreferences;
 
   String get _status {
     if (manager.running) {
@@ -797,40 +895,42 @@ class _BibleDownloadCard extends StatelessWidget {
                     ?.copyWith(color: colors.onSurfaceVariant),
               ),
             ],
-            const SizedBox(height: 4),
-            SwitchListTile(
-              dense: true,
-              contentPadding: EdgeInsets.zero,
-              value: manager.autoDownloadEnabled,
-              onChanged: (value) => manager.setAutoDownloadEnabled(value),
-              title: Text(
-                'Download automatically',
-                style: Theme.of(context).textTheme.bodyMedium
-                    ?.copyWith(fontWeight: FontWeight.w600),
-              ),
-            ),
-            SwitchListTile(
-              dense: true,
-              contentPadding: EdgeInsets.zero,
-              value: manager.wifiOnly,
-              onChanged: manager.autoDownloadEnabled
-                  ? (value) => manager.setWifiOnly(value)
-                  : null,
-              title: Text(
-                'Wi-Fi only',
-                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                  fontWeight: FontWeight.w600,
-                  color: manager.autoDownloadEnabled
-                      ? colors.onSurface
-                      : colors.onSurfaceVariant,
+            if (showPreferences) ...[
+              const SizedBox(height: 4),
+              SwitchListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                value: manager.autoDownloadEnabled,
+                onChanged: (value) => manager.setAutoDownloadEnabled(value),
+                title: Text(
+                  'Download automatically',
+                  style: Theme.of(context).textTheme.bodyMedium
+                      ?.copyWith(fontWeight: FontWeight.w600),
                 ),
               ),
-              subtitle: Text(
-                'Protect mobile data on phones and tablets',
-                style: Theme.of(context).textTheme.bodySmall
-                    ?.copyWith(color: colors.onSurfaceVariant),
+              SwitchListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                value: manager.wifiOnly,
+                onChanged: manager.autoDownloadEnabled
+                    ? (value) => manager.setWifiOnly(value)
+                    : null,
+                title: Text(
+                  'Wi-Fi only',
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                    color: manager.autoDownloadEnabled
+                        ? colors.onSurface
+                        : colors.onSurfaceVariant,
+                  ),
+                ),
+                subtitle: Text(
+                  'Protect mobile data on phones and tablets',
+                  style: Theme.of(context).textTheme.bodySmall
+                      ?.copyWith(color: colors.onSurfaceVariant),
+                ),
               ),
-            ),
+            ],
           ],
         ),
       ),

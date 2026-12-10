@@ -83,7 +83,7 @@ flutter:
     - assets/logo_color.png
     - assets/logo_white.png
     - assets/chichewa_hymns.json
-    - assets/english_hymns.json
+    - assets/english_hymns_384_corrected.json
 
   fonts:
     - family: Manrope
