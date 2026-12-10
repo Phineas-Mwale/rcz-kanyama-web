@@ -49,7 +49,7 @@ function showFlutterLoadError(error) {
 
 _flutter.loader.load({
   serviceWorkerSettings: {
-    serviceWorkerVersion: "2289819462" /* Flutter's service worker is deprecated and will be removed in a future Flutter release. */
+    serviceWorkerVersion: "1936567305" /* Flutter's service worker is deprecated and will be removed in a future Flutter release. */
   },
   onEntrypointLoaded: function (engineInitializer) {
     engineInitializer.initializeEngine()

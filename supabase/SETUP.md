@@ -23,12 +23,14 @@ For a brand-new project:
 7. Run [`add_guest_sessions.sql`](./add_guest_sessions.sql) the same way.
 8. Run [`protect_member_registration.sql`](./protect_member_registration.sql)
    the same way.
+9. Run [`member_recovery.sql`](./member_recovery.sql) the same way.
 
 For the existing live project, run these scripts in order:
 
 1. [`add_media_history_notice_reads.sql`](./add_media_history_notice_reads.sql)
 2. [`add_guest_sessions.sql`](./add_guest_sessions.sql)
 3. [`protect_member_registration.sql`](./protect_member_registration.sql)
+4. [`member_recovery.sql`](./member_recovery.sql)
 The original Media Team / congregation-history migration reported as applied,
 but the live API returned `PGRST205` for `media_team_accounts`,
 `church_history_entries` and `church_history_photos`. The corrective script is
@@ -73,6 +75,21 @@ order by record_count desc, normalized_name;
 
 Do not merge records solely from this query; verify each person with the
 Secretariat first.
+
+The member-recovery migration adds a protected Secretariat review queue. A
+single exact match can be reconnected only after the member proves control of
+the existing phone by SMS OTP. Changed phone numbers, ambiguous duplicate
+matches, and other possible matches stay as guests until an active Secretariat
+member reviews them. Approval reconnects the app account to the existing row;
+it does not change the member ID, section, or registration date. A Secretariat
+member can also explicitly approve a genuinely new person when the submitted
+details resemble an existing record.
+
+To use automatic OTP verification, enable **Authentication > Sign In / Providers
+> Phone** and configure a supported SMS provider and message template. Until a
+provider is configured, matching users can continue as guests and submit a
+request for Secretariat review. Existing duplicate member rows are never
+automatically deleted or merged.
 
 Automatic Bible downloads use the `bibles` Storage bucket and its `catalog.json`
 file. The catalog should contain only supported translations with a package path

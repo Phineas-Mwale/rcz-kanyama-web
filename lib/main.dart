@@ -24,6 +24,7 @@ import 'features/bible/presentation/bible_home_page.dart';
 import 'features/congregation_history/presentation/congregation_history_page.dart';
 import 'features/media_team/presentation/media_team_access_page.dart';
 import 'features/admin/presentation/admin_dashboard_page.dart';
+import 'features/members/domain/zambian_phone.dart';
 import 'features/notices/notice_read_service.dart';
 import 'features/notes/data/notes_repository.dart';
 import 'features/notes/domain/note.dart';
@@ -70,7 +71,38 @@ class RczKanyamaApp extends StatefulWidget {
   State<RczKanyamaApp> createState() => _RczKanyamaAppState();
 }
 
+class _MemberRegistrationResult {
+  const _MemberRegistrationResult({required this.status, this.deviceId});
+
+  factory _MemberRegistrationResult.fromResponse(dynamic response) {
+    if (response is! Map) {
+      throw StateError('The member registration response was invalid.');
+    }
+
+    final values = Map<String, dynamic>.from(response);
+    final status = values['status']?.toString();
+    if (status != 'member_registered' && status != 'member_reconnected') {
+      throw StateError('The member registration response was incomplete.');
+    }
+
+    return _MemberRegistrationResult(
+      status: status!,
+      deviceId: values['device_id']?.toString(),
+    );
+  }
+
+  final String status;
+  final String? deviceId;
+}
+
+class _MemberRecoveryPending implements Exception {}
+
+class _SecretariatReviewRequired implements Exception {
+  const _SecretariatReviewRequired();
+}
+
 class _RczKanyamaAppState extends State<RczKanyamaApp> {
+  final _navigatorKey = GlobalKey<NavigatorState>();
   late bool _isDark = widget.preferences.getBool('dark_mode') ?? false;
   late double _textScale =
       widget.preferences.getDouble('reader_font_scale') ?? 1.0;
@@ -80,6 +112,7 @@ class _RczKanyamaAppState extends State<RczKanyamaApp> {
   late bool _isGuest = widget.preferences.getBool('is_guest') ?? false;
   bool _registeringAsMember = false;
   bool _showFirstWelcome = false;
+  bool _validatingCachedMember = false;
 
   bool get _hasProfile =>
       !_isGuest && _name != null && _section != null && _phone != null;
@@ -88,13 +121,85 @@ class _RczKanyamaAppState extends State<RczKanyamaApp> {
   void initState() {
     super.initState();
     if (_hasProfile) {
-      unawaited(_syncMember(_name!, _phone!, _section!));
+      _validatingCachedMember = true;
+      unawaited(_restoreCachedMember());
     }
     if (_isGuest &&
         !(widget.preferences.getBool('first_welcome_seen') ?? false)) {
       _showFirstWelcome = true;
     }
     unawaited(_prepareBibleDownloads());
+  }
+
+  Future<void> _restoreCachedMember() async {
+    final name = _name!;
+    final phone = _phone!;
+    final section = _section!;
+    try {
+      final result = await _syncMember(name, phone, section);
+      if (result.deviceId != null) {
+        await widget.preferences.setString('device_id', result.deviceId!);
+      }
+    } on PostgrestException catch (error) {
+      debugPrint(
+        'Cached member profile requires verification: ${error.message}',
+      );
+      if (_isRecoveryMarker(error)) {
+        try {
+          await _requestMemberRecovery(name, phone, section);
+        } on PostgrestException catch (requestError) {
+          debugPrint(
+            'Member recovery request could not be saved: $requestError',
+          );
+        } on StateError catch (requestError) {
+          debugPrint(
+            'Member recovery request could not be saved: $requestError',
+          );
+        } on AuthException catch (requestError) {
+          debugPrint(
+            'Member recovery request authentication failed: $requestError',
+          );
+        }
+      }
+      await _switchToGuestAfterRestore();
+    } on AuthException catch (error) {
+      debugPrint('Cached member authentication could not be verified: $error');
+      await _switchToGuestAfterRestore();
+    } catch (error) {
+      debugPrint('Cached member profile could not be verified: $error');
+      await _switchToGuestAfterRestore();
+    } finally {
+      if (mounted) setState(() => _validatingCachedMember = false);
+    }
+  }
+
+  Future<void> _switchToGuestAfterRestore() async {
+    try {
+      await _enterGuest();
+    } on PostgrestException catch (error) {
+      debugPrint('Guest session could not be recorded: $error');
+      await _setGuestLocally();
+    } on AuthException catch (error) {
+      debugPrint('Guest authentication could not be started: $error');
+      await _setGuestLocally();
+    } on StateError catch (error) {
+      debugPrint('Guest session could not be created: $error');
+      await _setGuestLocally();
+    }
+  }
+
+  Future<void> _setGuestLocally() async {
+    await widget.preferences.setBool('is_guest', true);
+    if (!mounted) return;
+    setState(() {
+      _isGuest = true;
+      _name = 'Guest';
+      _phone = null;
+      _section = null;
+      _registeringAsMember = false;
+      _showFirstWelcome =
+          !(widget.preferences.getBool('first_welcome_seen') ?? false);
+    });
   }
 
   Future<void> _prepareBibleDownloads() async {
@@ -111,12 +216,23 @@ class _RczKanyamaAppState extends State<RczKanyamaApp> {
 
   Future<void> _saveProfile(String name, String phone, String section) async {
     final isFirstRegistration = !_hasProfile && !_isGuest;
-    // Save to the device only after Supabase confirms the profile update.
-    await _syncMember(name, phone, section, throwOnFailure: true);
+    _MemberRegistrationResult result;
+    try {
+      result = await _registerOrRecover(name, phone, section);
+    } on _MemberRecoveryPending {
+      if (!_hasProfile) {
+        await _enterGuest();
+        return;
+      }
+      throw const _SecretariatReviewRequired();
+    }
 
     await widget.preferences.setString('member_name', name);
     await widget.preferences.setString('member_phone', phone);
     await widget.preferences.setString('member_section', section);
+    if (result.deviceId != null) {
+      await widget.preferences.setString('device_id', result.deviceId!);
+    }
     await widget.preferences.remove('is_guest');
     if (_isGuest) {
       final userId = Supabase.instance.client.auth.currentUser?.id;
@@ -147,6 +263,180 @@ class _RczKanyamaAppState extends State<RczKanyamaApp> {
     });
   }
 
+  Future<_MemberRegistrationResult> _registerOrRecover(
+    String name,
+    String phone,
+    String section,
+  ) async {
+    try {
+      return await _syncMember(name, phone, section);
+    } on PostgrestException catch (error) {
+      if (_isVerificationRequired(error)) {
+        final verified = await _requestPhoneVerification(phone);
+        if (verified) {
+          try {
+            return await _syncMember(name, phone, section);
+          } on PostgrestException catch (retryError) {
+            if (!_isRecoveryMarker(retryError)) rethrow;
+          }
+        }
+        await _requestMemberRecovery(name, phone, section);
+        throw _MemberRecoveryPending();
+      }
+
+      if (_isSecretariatReviewRequired(error)) {
+        await _requestMemberRecovery(name, phone, section);
+        throw _MemberRecoveryPending();
+      }
+
+      rethrow;
+    }
+  }
+
+  bool _isVerificationRequired(PostgrestException error) =>
+      error.message.contains('MEMBER_VERIFICATION_REQUIRED');
+
+  bool _isSecretariatReviewRequired(PostgrestException error) =>
+      error.message.contains('MEMBER_SECRETARIAT_REVIEW');
+
+  bool _isRecoveryMarker(PostgrestException error) =>
+      _isVerificationRequired(error) || _isSecretariatReviewRequired(error);
+
+  Future<void> _requestMemberRecovery(
+    String name,
+    String phone,
+    String section,
+  ) async {
+    final deviceId =
+        widget.preferences.getString('device_id') ?? const Uuid().v4();
+    await widget.preferences.setString('device_id', deviceId);
+    final response = await Supabase.instance.client.rpc(
+      'request_member_recovery',
+      params: {
+        'p_device_id': deviceId,
+        'p_name': name,
+        'p_phone': phone,
+        'p_section': section,
+      },
+    );
+    if (response is! Map ||
+        Map<String, dynamic>.from(response)['status'] != 'pending') {
+      throw StateError('The member recovery request was not accepted.');
+    }
+  }
+
+  Future<bool> _requestPhoneVerification(String phone) async {
+    final client = Supabase.instance.client;
+    final e164Phone = zambianPhoneToE164(phone);
+    try {
+      await client.auth.updateUser(UserAttributes(phone: e164Phone));
+    } on AuthException catch (error) {
+      debugPrint('Phone verification could not start: ${error.message}');
+      return false;
+    }
+
+    final dialogContext = _navigatorKey.currentContext;
+    if (!mounted || dialogContext == null || !dialogContext.mounted) {
+      return false;
+    }
+
+    final codeController = TextEditingController();
+    var verifying = false;
+    String? errorMessage;
+    try {
+      return await showDialog<bool>(
+            context: dialogContext,
+            barrierDismissible: false,
+            builder: (context) => StatefulBuilder(
+              builder: (context, setDialogState) => AlertDialog(
+                title: const Text('Verify your phone'),
+                content: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Enter the SMS code sent to $e164Phone.'),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: codeController,
+                      keyboardType: TextInputType.number,
+                      inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                      maxLength: 6,
+                      decoration: const InputDecoration(
+                        labelText: 'Verification code',
+                      ),
+                    ),
+                    if (errorMessage != null)
+                      Text(
+                        errorMessage!,
+                        style: TextStyle(
+                          color: Theme.of(context).colorScheme.error,
+                        ),
+                      ),
+                  ],
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: verifying
+                        ? null
+                        : () => Navigator.of(context).pop(false),
+                    child: const Text('Continue as guest'),
+                  ),
+                  FilledButton(
+                    onPressed: verifying
+                        ? null
+                        : () async {
+                            final code = codeController.text.trim();
+                            if (!RegExp(r'^\d{6}$').hasMatch(code)) {
+                              setDialogState(
+                                () => errorMessage =
+                                    'Enter the 6-digit code from the SMS.',
+                              );
+                              return;
+                            }
+                            setDialogState(() {
+                              verifying = true;
+                              errorMessage = null;
+                            });
+                            try {
+                              await client.auth.verifyOTP(
+                                phone: e164Phone,
+                                token: code,
+                                type: OtpType.phoneChange,
+                              );
+                              if (context.mounted) {
+                                Navigator.of(context).pop(true);
+                              }
+                            } on AuthException catch (error) {
+                              setDialogState(
+                                () => errorMessage = 'The code could not be verified. Check it and try again.',
+                              );
+                              debugPrint(
+                                'Phone verification failed: ${error.message}',
+                              );
+                            } finally {
+                              if (context.mounted) {
+                                setDialogState(() => verifying = false);
+                              }
+                            }
+                          },
+                    child: verifying
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Text('Verify'),
+                  ),
+                ],
+              ),
+            ),
+          ) ??
+          false;
+    } finally {
+      codeController.dispose();
+    }
+  }
+
   Future<void> _enterGuest() async {
     final client = Supabase.instance.client;
     if (client.auth.currentSession == null) {
@@ -163,16 +453,7 @@ class _RczKanyamaAppState extends State<RczKanyamaApp> {
           onConflict: 'user_id',
           ignoreDuplicates: true,
         );
-    await widget.preferences.setBool('is_guest', true);
-    if (!mounted) return;
-    setState(() {
-      _isGuest = true;
-      _name = 'Guest';
-      _phone = null;
-      _section = null;
-      _showFirstWelcome =
-          !(widget.preferences.getBool('first_welcome_seen') ?? false);
-    });
+    await _setGuestLocally();
   }
 
   void _startMemberRegistration() {
@@ -184,47 +465,93 @@ class _RczKanyamaAppState extends State<RczKanyamaApp> {
     if (mounted) setState(() => _showFirstWelcome = false);
   }
 
-  Future<void> _syncMember(
+  Future<_MemberRegistrationResult> _syncMember(
     String name,
     String phone,
-    String section, {
-    bool throwOnFailure = false,
-  }) async {
+    String section,
+  ) async {
+    final client = Supabase.instance.client;
+
+    if (client.auth.currentSession == null) {
+      await client.auth.signInAnonymously();
+    }
+
+    final deviceId =
+        widget.preferences.getString('device_id') ?? const Uuid().v4();
+
+    await widget.preferences.setString('device_id', deviceId);
+
+    final response = await client.rpc(
+      'register_member',
+      params: {
+        'p_device_id': deviceId,
+        'p_name': name,
+        'p_phone': phone,
+        'p_section': section,
+        'p_app_version': '1.0.0',
+      },
+    );
+
+    return _MemberRegistrationResult.fromResponse(response);
+  }
+
+  Future<Map<String, dynamic>> _getMemberRecoveryStatus() async {
+    final response = await Supabase.instance.client.rpc(
+      'get_member_recovery_status',
+    );
+    if (response is! Map) {
+      throw StateError('The member recovery status response was invalid.');
+    }
+    return Map<String, dynamic>.from(response);
+  }
+
+  Future<void> _applyApprovedMember(Map<String, dynamic> response) async {
+    final name = response['name']?.toString();
+    final phone = response['phone']?.toString();
+    final section = response['section']?.toString();
+    final deviceId = response['device_id']?.toString();
+    if (name == null || phone == null || section == null || deviceId == null) {
+      throw StateError('The verified member profile was incomplete.');
+    }
+
+    await widget.preferences.setString('member_name', name);
+    await widget.preferences.setString('member_phone', phone);
+    await widget.preferences.setString('member_section', section);
+    await widget.preferences.setString('device_id', deviceId);
+    await widget.preferences.remove('is_guest');
+    if (!mounted) return;
+    setState(() {
+      _name = name;
+      _phone = phone;
+      _section = section;
+      _isGuest = false;
+      _registeringAsMember = false;
+    });
+  }
+
+  Future<String> _checkMemberStatus() async {
     try {
-      final client = Supabase.instance.client;
-
-      // Member profiles use anonymous Supabase authentication.
-      if (client.auth.currentSession == null) {
-        await client.auth.signInAnonymously();
+      final response = await _getMemberRecoveryStatus();
+      switch (response['status']) {
+        case 'approved':
+          await _applyApprovedMember(response);
+          return 'Your membership has been verified.';
+        case 'pending':
+          return 'The Secretariat is reviewing your request. You can continue using the app as a guest.';
+        case 'rejected':
+          return 'The request was not approved. Please contact the Secretariat; guest access remains available.';
+        default:
+          return 'There is no pending recovery request for this app account.';
       }
-
-      // Keep the same device ID so an edit updates the existing member row.
-      final deviceId =
-          widget.preferences.getString('device_id') ?? const Uuid().v4();
-
-      await widget.preferences.setString('device_id', deviceId);
-
-      await client.rpc(
-        'register_member',
-        params: {
-          'p_device_id': deviceId,
-          'p_name': name,
-          'p_phone': phone,
-          'p_section': section,
-          'p_app_version': '1.0.0',
-        },
-      );
-
-      debugPrint('Member profile synced successfully.');
-    } on AuthException catch (error) {
-      debugPrint('Member authentication could not sync: ${error.message}');
-      if (throwOnFailure) rethrow;
     } on PostgrestException catch (error) {
-      debugPrint('Member profile could not sync: ${error.message}');
-      if (throwOnFailure) rethrow;
-    } catch (error) {
-      debugPrint('Member profile could not sync: $error');
-      if (throwOnFailure) rethrow;
+      debugPrint('Member recovery status could not load: $error');
+      return 'Could not check your status. Please try again when connected.';
+    } on AuthException catch (error) {
+      debugPrint('Member recovery status authentication failed: $error');
+      return 'Could not check your status. Please try again when connected.';
+    } on StateError catch (error) {
+      debugPrint('Member recovery status was invalid: $error');
+      return 'Could not check your status. Please try again later.';
     }
   }
 
@@ -242,6 +569,7 @@ class _RczKanyamaAppState extends State<RczKanyamaApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      navigatorKey: _navigatorKey,
       title: 'RCZ - Kanyama',
       debugShowCheckedModeBanner: false,
       themeMode: _isDark ? ThemeMode.dark : ThemeMode.light,
@@ -260,6 +588,8 @@ class _RczKanyamaAppState extends State<RczKanyamaApp> {
       ),
       home: _showFirstWelcome
           ? _FirstWelcomePage(onContinue: _completeFirstWelcome)
+          : _validatingCachedMember
+          ? const Scaffold(body: Center(child: CircularProgressIndicator()))
           : _registeringAsMember
           ? OnboardingScreen(onComplete: _saveProfile, onGuest: _enterGuest)
           : _hasProfile || _isGuest
@@ -270,6 +600,7 @@ class _RczKanyamaAppState extends State<RczKanyamaApp> {
               isGuest: _isGuest,
               onSaveProfile: _saveProfile,
               onBecomeMember: _startMemberRegistration,
+              onCheckMemberStatus: _checkMemberStatus,
               preferences: widget.preferences,
               isDark: _isDark,
               onToggleTheme: _toggleTheme,
@@ -353,8 +684,10 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
         debugPrint('Initial member profile could not be saved: $error');
         if (mounted) {
           _showMessage(
-            error is PostgrestException &&
-                    error.message.contains('POSSIBLE_EXISTING_MEMBER')
+            error is _SecretariatReviewRequired
+                ? 'This profile change needs Secretariat verification. Your existing membership has not been changed.'
+                : error is PostgrestException &&
+                      error.message.contains('POSSIBLE_EXISTING_MEMBER')
                 ? 'A possible existing member record needs verification. Please contact the Secretariat before registering again.'
                 : 'We could not save your details. Please check your connection and try again.',
           );
@@ -798,6 +1131,7 @@ class MainShell extends StatefulWidget {
     required this.isGuest,
     required this.onSaveProfile,
     required this.onBecomeMember,
+    required this.onCheckMemberStatus,
     required this.preferences,
     required this.isDark,
     required this.onToggleTheme,
@@ -812,6 +1146,7 @@ class MainShell extends StatefulWidget {
   final Future<void> Function(String name, String phone, String section)
   onSaveProfile;
   final VoidCallback onBecomeMember;
+  final Future<String> Function() onCheckMemberStatus;
   final SharedPreferences preferences;
   final bool isDark;
   final VoidCallback onToggleTheme;
@@ -909,6 +1244,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         isGuest: widget.isGuest,
         onSaveProfile: widget.onSaveProfile,
         onBecomeMember: widget.onBecomeMember,
+        onCheckMemberStatus: widget.onCheckMemberStatus,
         isDark: widget.isDark,
         preferences: widget.preferences,
         onToggleTheme: widget.onToggleTheme,
@@ -1355,11 +1691,13 @@ class SermonVideo {
   DateTime? get sortDate => publishedAt ?? createdAt;
 
   factory SermonVideo.fromJson(Map<String, dynamic> json) {
-    final idValue = json['videoId'] ??
+    final idValue =
+        json['videoId'] ??
         json['video_id'] ??
         json['youtube_video_id'] ??
         json['id'];
-    final id = parseYoutubeVideoId(
+    final id =
+        parseYoutubeVideoId(
           idValue is Map
               ? (idValue['videoId'] ?? idValue['video_id'] ?? '').toString()
               : (idValue ?? '').toString(),
@@ -3303,8 +3641,8 @@ class _NotesPageState extends State<NotesPage> {
                                                           .labelSmall
                                                           ?.copyWith(
                                                             fontSize: 8.5,
-                                                            color:
-                                                                colors.secondary,
+                                                            color: colors
+                                                                .secondary,
                                                             letterSpacing: 1,
                                                           ),
                                                     ),
@@ -3324,8 +3662,7 @@ class _NotesPageState extends State<NotesPage> {
                                                       fontSize: 9,
                                                       fontWeight:
                                                           FontWeight.w700,
-                                                      color:
-                                                          colors.secondary,
+                                                      color: colors.secondary,
                                                       letterSpacing: 0.4,
                                                     ),
                                               ),
@@ -3341,8 +3678,8 @@ class _NotesPageState extends State<NotesPage> {
                                                   .textTheme
                                                   .bodySmall
                                                   ?.copyWith(
-                                                    color: colors
-                                                        .onSurfaceVariant,
+                                                    color:
+                                                        colors.onSurfaceVariant,
                                                     height: 1.45,
                                                   ),
                                             ),
@@ -4355,6 +4692,7 @@ class _SecretariatDashboardPageState extends State<SecretariatDashboardPage> {
   bool _loading = true;
   List<Map<String, dynamic>> _items = [];
   List<Map<String, dynamic>> _members = [];
+  List<Map<String, dynamic>> _recoveryRequests = [];
   String _memberSection = 'All sections';
   RealtimeChannel? _membersChannel;
 
@@ -4368,7 +4706,10 @@ class _SecretariatDashboardPageState extends State<SecretariatDashboardPage> {
           event: PostgresChangeEvent.all,
           schema: 'public',
           table: 'members',
-          callback: (_) => _loadMembers(),
+          callback: (_) {
+            _loadMembers();
+            _loadRecoveryRequests();
+          },
         )
         .subscribe();
   }
@@ -4395,6 +4736,7 @@ class _SecretariatDashboardPageState extends State<SecretariatDashboardPage> {
       if (mounted) setState(() => _loading = false);
     }
     await _loadMembers();
+    await _loadRecoveryRequests();
   }
 
   Future<void> _loadMembers() async {
@@ -4413,6 +4755,155 @@ class _SecretariatDashboardPageState extends State<SecretariatDashboardPage> {
       );
     } catch (error) {
       debugPrint('Secretariat members could not load: $error');
+    }
+  }
+
+  Future<void> _loadRecoveryRequests() async {
+    try {
+      final response = await Supabase.instance.client.rpc(
+        'list_member_recovery_requests',
+      );
+      if (response is! List) {
+        throw StateError('The recovery request response was invalid.');
+      }
+      final requests = response.map((row) {
+        if (row is! Map) {
+          throw StateError('A recovery request was invalid.');
+        }
+        return Map<String, dynamic>.from(row);
+      }).toList();
+      if (mounted) setState(() => _recoveryRequests = requests);
+    } on PostgrestException catch (error) {
+      debugPrint('Member recovery requests could not load: $error');
+      if (mounted) {
+        _message('Could not load member recovery requests.');
+      }
+    } on StateError catch (error) {
+      debugPrint('Member recovery requests were invalid: $error');
+    }
+  }
+
+  List<Map<String, dynamic>> _recoveryCandidates(Map<String, dynamic> request) {
+    final candidates = request['candidates'];
+    if (candidates is! List) return [];
+    return candidates.whereType<Map>().map(Map<String, dynamic>.from).toList();
+  }
+
+  String _recoveryReasonLabel(String reason) {
+    switch (reason) {
+      case 'phone_verification':
+        return 'Phone verification was unavailable or incomplete';
+      case 'member_profile_change':
+        return 'A change to an existing profile needs review';
+      default:
+        return 'A possible existing member needs verification';
+    }
+  }
+
+  Future<String?> _chooseRecoveryCandidate(
+    List<Map<String, dynamic>> candidates,
+  ) async {
+    return showDialog<String>(
+      context: context,
+      builder: (dialogContext) => SimpleDialog(
+        title: const Text('Choose the existing member record'),
+        children: [
+          for (final candidate in candidates)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(
+                dialogContext,
+                candidate['device_id']?.toString(),
+              ),
+              child: ListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(candidate['name']?.toString() ?? 'Unknown name'),
+                subtitle: Text(
+                  '${candidate['phone'] ?? 'No phone'} • '
+                  '${candidate['section'] ?? 'No section'} • '
+                  'Registered ${candidate['registered_at']?.toString().split('T').first ?? 'date unknown'}',
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Future<bool> _confirmRecoveryAction(String action, String name) async {
+    final title = switch (action) {
+      'reconnect' => 'Reconnect existing membership?',
+      'register_new' => 'Register as a new member?',
+      _ => 'Reject recovery request?',
+    };
+    final message = switch (action) {
+      'reconnect' =>
+        'This reconnects $name to the selected record and updates only the phone number if needed. The member ID, section and registration history remain unchanged.',
+      'register_new' =>
+        'This creates a new member record for $name. Confirm that this is a different person from any matching existing records.',
+      _ => 'This request will be rejected. No member record will be changed.',
+    };
+    return await showDialog<bool>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            title: Text(title),
+            content: Text(message),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext, false),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dialogContext, true),
+                child: Text(
+                  action == 'register_new'
+                      ? 'Approve new member'
+                      : action == 'reconnect'
+                      ? 'Reconnect'
+                      : 'Reject',
+                ),
+              ),
+            ],
+          ),
+        ) ??
+        false;
+  }
+
+  Future<void> _reviewRecoveryRequest(
+    Map<String, dynamic> request,
+    String action,
+  ) async {
+    final name = request['submitted_name']?.toString() ?? 'this person';
+    String? candidateDeviceId;
+    if (action == 'reconnect') {
+      final candidates = _recoveryCandidates(request);
+      if (candidates.isEmpty) return;
+      candidateDeviceId = await _chooseRecoveryCandidate(candidates);
+      if (candidateDeviceId == null || !mounted) return;
+    }
+
+    if (!await _confirmRecoveryAction(action, name) || !mounted) return;
+
+    try {
+      await Supabase.instance.client.rpc(
+        'review_member_recovery_request',
+        params: {
+          'p_request_id': request['request_id'],
+          'p_action': action,
+          'p_candidate_device_id': candidateDeviceId,
+        },
+      );
+      _message(
+        action == 'reject'
+            ? 'Recovery request rejected.'
+            : 'Recovery request approved.',
+      );
+      await _loadMembers();
+      await _loadRecoveryRequests();
+    } on PostgrestException catch (error) {
+      debugPrint('Member recovery review failed: $error');
+      _message(
+        'The recovery request could not be reviewed. Refresh and retry.',
+      );
     }
   }
 
@@ -4829,6 +5320,89 @@ class _SecretariatDashboardPageState extends State<SecretariatDashboardPage> {
                     child: Column(
                       children: [
                         ListTile(
+                          leading: const Icon(Icons.fact_check_outlined),
+                          title: const Text('Member recovery requests'),
+                          subtitle: Text(
+                            '${_recoveryRequests.length} awaiting review',
+                          ),
+                        ),
+                        if (_recoveryRequests.isEmpty)
+                          const Padding(
+                            padding: EdgeInsets.fromLTRB(16, 0, 16, 16),
+                            child: Text(
+                              'There are no pending recovery requests.',
+                            ),
+                          )
+                        else
+                          ..._recoveryRequests.map((request) {
+                            final candidates = _recoveryCandidates(request);
+                            final name =
+                                request['submitted_name']?.toString() ??
+                                'Unknown name';
+                            final reason = _recoveryReasonLabel(
+                              request['reason']?.toString() ?? '',
+                            );
+                            return Column(
+                              children: [
+                                const Divider(height: 1),
+                                ListTile(
+                                  title: Text(name),
+                                  subtitle: Text(
+                                    'Phone: ${request['submitted_phone'] ?? 'Unknown'} • '
+                                    'Section: ${request['submitted_section'] ?? 'Unknown'}\n'
+                                    '$reason • ${candidates.length} possible existing record(s)',
+                                  ),
+                                ),
+                                Padding(
+                                  padding: const EdgeInsets.fromLTRB(
+                                    12,
+                                    0,
+                                    12,
+                                    12,
+                                  ),
+                                  child: Wrap(
+                                    alignment: WrapAlignment.end,
+                                    spacing: 8,
+                                    children: [
+                                      if (candidates.isNotEmpty)
+                                        FilledButton.tonal(
+                                          onPressed: () =>
+                                              _reviewRecoveryRequest(
+                                                request,
+                                                'reconnect',
+                                              ),
+                                          child: const Text(
+                                            'Reconnect existing',
+                                          ),
+                                        ),
+                                      TextButton(
+                                        onPressed: () => _reviewRecoveryRequest(
+                                          request,
+                                          'register_new',
+                                        ),
+                                        child: const Text('Register as new'),
+                                      ),
+                                      TextButton(
+                                        onPressed: () => _reviewRecoveryRequest(
+                                          request,
+                                          'reject',
+                                        ),
+                                        child: const Text('Reject'),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            );
+                          }),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Card(
+                    child: Column(
+                      children: [
+                        ListTile(
                           leading: const Icon(Icons.table_view_outlined),
                           title: const Text('Member register'),
                           subtitle: Text(
@@ -5024,7 +5598,9 @@ class _EditProfileDialogState extends State<_EditProfileDialog> {
       if (!mounted) return;
       setState(() => _saving = false);
       _showMessage(
-        'Your profile could not be updated. Check your connection and try again.',
+        error is _SecretariatReviewRequired
+            ? 'This change needs Secretariat verification. Your existing member record was not changed.'
+            : 'Your profile could not be updated. Check your connection and try again.',
       );
     }
   }
@@ -5108,6 +5684,7 @@ class MorePage extends StatelessWidget {
     required this.isGuest,
     required this.onSaveProfile,
     required this.onBecomeMember,
+    required this.onCheckMemberStatus,
     required this.isDark,
     required this.preferences,
     required this.onToggleTheme,
@@ -5122,6 +5699,7 @@ class MorePage extends StatelessWidget {
   final Future<void> Function(String name, String phone, String section)
   onSaveProfile;
   final VoidCallback onBecomeMember;
+  final Future<String> Function() onCheckMemberStatus;
   final bool isDark;
   final SharedPreferences preferences;
   final VoidCallback onToggleTheme;
@@ -5225,6 +5803,14 @@ class MorePage extends StatelessWidget {
     }
   }
 
+  Future<void> _checkMemberStatus(BuildContext context) async {
+    final message = await onCheckMemberStatus();
+    if (context.mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(message)));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
@@ -5237,17 +5823,36 @@ class MorePage extends StatelessWidget {
         children: [
           if (isGuest)
             Card(
-              child: ListTile(
-                leading: const CircleAvatar(
-                  child: Icon(Icons.person_outline_rounded),
-                ),
-                title: const Text('Guest access'),
-                subtitle: const Text(
-                  'You are browsing without registering as a congregation member.',
-                ),
-                trailing: TextButton(
-                  onPressed: onBecomeMember,
-                  child: const Text('Register'),
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: CircleAvatar(
+                        child: Icon(Icons.person_outline_rounded),
+                      ),
+                      title: Text('Guest access'),
+                      subtitle: Text(
+                        'You can use the app while a member registration or recovery is reviewed.',
+                      ),
+                    ),
+                    Wrap(
+                      alignment: WrapAlignment.end,
+                      spacing: 8,
+                      children: [
+                        TextButton(
+                          onPressed: () => _checkMemberStatus(context),
+                          child: const Text('Check status'),
+                        ),
+                        FilledButton.tonal(
+                          onPressed: onBecomeMember,
+                          child: const Text('Register'),
+                        ),
+                      ],
+                    ),
+                  ],
                 ),
               ),
             ),
@@ -7358,9 +7963,7 @@ class _OwnerAdminTileState extends State<_OwnerAdminTile> {
           title: 'Admin Dashboard',
           subtitle: 'Owner-only administration',
           onTap: () => Navigator.of(context).push(
-            MaterialPageRoute<void>(
-              builder: (_) => const AdminDashboardPage(),
-            ),
+            MaterialPageRoute<void>(builder: (_) => const AdminDashboardPage()),
           ),
         ),
       ],
@@ -7436,17 +8039,11 @@ class _AndroidEmbedPlayerState extends State<_AndroidEmbedPlayer> {
 
     if (mounted) setState(() {});
 
-    await controller.setJavaScriptMode(
-      JavaScriptMode.unrestricted,
-    );
+    await controller.setJavaScriptMode(JavaScriptMode.unrestricted);
 
     await controller.loadRequest(
-      Uri.parse(
-        'https://www.youtube.com/embed/$videoId?playsinline=1&rel=0',
-      ),
-      headers: {
-        'Referer': 'https://rcz-kanyama-web.vercel.app/',
-      },
+      Uri.parse('https://www.youtube.com/embed/$videoId?playsinline=1&rel=0'),
+      headers: {'Referer': 'https://rcz-kanyama-web.vercel.app/'},
     );
   }
 
@@ -7454,7 +8051,9 @@ class _AndroidEmbedPlayerState extends State<_AndroidEmbedPlayer> {
   Widget build(BuildContext context) {
     final c = _webController;
     if (c == null) {
-      return const Center(child: CircularProgressIndicator(color: Colors.white70));
+      return const Center(
+        child: CircularProgressIndicator(color: Colors.white70),
+      );
     }
     return WebViewWidget(controller: c);
   }
