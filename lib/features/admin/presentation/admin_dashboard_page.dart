@@ -3,10 +3,11 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../treasury/domain/treasury_models.dart';
 import 'admin_accounts_view.dart';
 import 'widgets/admin_widgets.dart';
 
-enum _Section { overview, secretariat, mediaTeam }
+enum _Section { overview, secretariat, mediaTeam, treasury }
 
 class AdminDashboardPage extends StatefulWidget {
   const AdminDashboardPage({super.key});
@@ -25,10 +26,9 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
 
   List<Map<String, dynamic>> _secretariat = const [];
   List<Map<String, dynamic>> _mediaTeam = const [];
+  List<Map<String, dynamic>> _treasuryApplications = const [];
   Map<String, dynamic> _secretariatStats = const {};
   Map<String, dynamic> _mediaTeamStats = const {};
-  List<Map<String, dynamic>> _recentSermons = const [];
-  int? _sermonCount;
 
   SupabaseClient get _client => Supabase.instance.client;
 
@@ -68,6 +68,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
       final results = await Future.wait([
         _client.rpc('admin_list_secretariat'),
         _client.rpc('admin_list_media_team'),
+        _client.rpc('admin_list_treasury_applications'),
         _client.rpc('admin_secretariat_stats'),
         _client.rpc('admin_media_team_stats'),
       ]);
@@ -75,8 +76,11 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
       setState(() {
         _secretariat = _asListOfMaps(results[0]);
         _mediaTeam = _asListOfMaps(results[1]);
-        _secretariatStats = _asMap(results[2]);
-        _mediaTeamStats = _asMap(results[3]);
+        _treasuryApplications = _asListOfMaps(results[2])
+            .map((row) => {...row, 'role': row['requested_role']})
+            .toList(growable: false);
+        _secretariatStats = _asMap(results[3]);
+        _mediaTeamStats = _asMap(results[4]);
         _loading = false;
       });
     } catch (error) {
@@ -86,31 +90,6 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
         _error = _friendly(error);
       });
       return;
-    }
-    unawaited(_loadSermons());
-  }
-
-  /// Sermon figures come from the existing `sermons` table. A failure here is
-  /// not fatal: the overview simply omits the sermon information.
-  Future<void> _loadSermons() async {
-    try {
-      final rows = await _client
-          .from('sermons')
-          .select('id,title,published_at,created_at')
-          .order('created_at', ascending: false)
-          .limit(1000);
-      if (!mounted) return;
-      final list = _asListOfMaps(rows);
-      setState(() {
-        _sermonCount = list.length;
-        _recentSermons = list.take(5).toList(growable: false);
-      });
-    } catch (_) {
-      if (!mounted) return;
-      setState(() {
-        _sermonCount = null;
-        _recentSermons = const [];
-      });
     }
   }
 
@@ -136,12 +115,12 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
   }
 
   int _total(Map<String, dynamic> stats) => [
-        'pending',
-        'active',
-        'inactive',
-        'rejected',
-        'legacy',
-      ].fold<int>(0, (sum, key) => sum + _stat(stats, key));
+    'pending',
+    'active',
+    'inactive',
+    'rejected',
+    'legacy',
+  ].fold<int>(0, (sum, key) => sum + _stat(stats, key));
 
   String _friendly(Object error) {
     if (error is PostgrestException) {
@@ -270,7 +249,8 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
         if (role == null || !mounted) return;
         await _confirmAndRun(
           title: 'Approve account?',
-          message: 'This will activate the Secretariat account for $name '
+          message:
+              'This will activate the Secretariat account for $name '
               'with the role $role.',
           confirmLabel: 'Approve',
           action: () => _client.rpc(
@@ -282,12 +262,15 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
       case AdminAccountAction.reject:
         await _confirmAndRun(
           title: 'Reject account?',
-          message: 'This will mark the account for $name as rejected and '
+          message:
+              'This will mark the account for $name as rejected and '
               'keep it inactive.',
           confirmLabel: 'Reject',
           destructive: true,
-          action: () => _client
-              .rpc('admin_reject_secretariat', params: {'p_user_id': userId}),
+          action: () => _client.rpc(
+            'admin_reject_secretariat',
+            params: {'p_user_id': userId},
+          ),
           successMessage: 'Secretariat account rejected.',
         );
       case AdminAccountAction.deactivate:
@@ -296,8 +279,10 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
           message: 'This will disable Secretariat access for $name.',
           confirmLabel: 'Deactivate',
           destructive: true,
-          action: () => _client.rpc('admin_deactivate_secretariat',
-              params: {'p_user_id': userId}),
+          action: () => _client.rpc(
+            'admin_deactivate_secretariat',
+            params: {'p_user_id': userId},
+          ),
           successMessage: 'Secretariat account deactivated.',
         );
       case AdminAccountAction.reactivate:
@@ -305,8 +290,10 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
           title: 'Reactivate account?',
           message: 'This will restore Secretariat access for $name.',
           confirmLabel: 'Reactivate',
-          action: () => _client.rpc('admin_reactivate_secretariat',
-              params: {'p_user_id': userId}),
+          action: () => _client.rpc(
+            'admin_reactivate_secretariat',
+            params: {'p_user_id': userId},
+          ),
           successMessage: 'Secretariat account reactivated.',
         );
     }
@@ -325,19 +312,24 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
           title: 'Approve Media Team account?',
           message: 'This will activate Media Team access for $name.',
           confirmLabel: 'Approve',
-          action: () => _client
-              .rpc('admin_approve_media_team', params: {'p_user_id': userId}),
+          action: () => _client.rpc(
+            'admin_approve_media_team',
+            params: {'p_user_id': userId},
+          ),
           successMessage: 'Media Team account approved.',
         );
       case AdminAccountAction.reject:
         await _confirmAndRun(
           title: 'Reject Media Team account?',
-          message: 'This will mark the account for $name as rejected and '
+          message:
+              'This will mark the account for $name as rejected and '
               'keep it inactive.',
           confirmLabel: 'Reject',
           destructive: true,
-          action: () => _client
-              .rpc('admin_reject_media_team', params: {'p_user_id': userId}),
+          action: () => _client.rpc(
+            'admin_reject_media_team',
+            params: {'p_user_id': userId},
+          ),
           successMessage: 'Media Team account rejected.',
         );
       case AdminAccountAction.deactivate:
@@ -346,8 +338,10 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
           message: 'This will disable Media Team access for $name.',
           confirmLabel: 'Deactivate',
           destructive: true,
-          action: () => _client.rpc('admin_deactivate_media_team',
-              params: {'p_user_id': userId}),
+          action: () => _client.rpc(
+            'admin_deactivate_media_team',
+            params: {'p_user_id': userId},
+          ),
           successMessage: 'Media Team account deactivated.',
         );
       case AdminAccountAction.reactivate:
@@ -355,10 +349,166 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
           title: 'Reactivate Media Team account?',
           message: 'This will restore Media Team access for $name.',
           confirmLabel: 'Reactivate',
-          action: () => _client.rpc('admin_reactivate_media_team',
-              params: {'p_user_id': userId}),
+          action: () => _client.rpc(
+            'admin_reactivate_media_team',
+            params: {'p_user_id': userId},
+          ),
           successMessage: 'Media Team account reactivated.',
         );
+    }
+  }
+
+  Future<String?> _chooseTreasurySection(
+    String name,
+    String? requestedSection,
+  ) {
+    return showDialog<String>(
+      context: context,
+      builder: (dialogContext) {
+        var section = treasurySections.contains(requestedSection)
+            ? requestedSection
+            : treasurySections.first;
+        return StatefulBuilder(
+          builder: (context, setLocal) => AlertDialog(
+            title: const Text('Assign Atumiki section'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Choose the approved section for $name.'),
+                const SizedBox(height: 8),
+                DropdownButtonFormField<String>(
+                  initialValue: section,
+                  decoration: InputDecoration(
+                    labelText:
+                        'Requested: ${requestedSection ?? 'not provided'}',
+                  ),
+                  items: treasurySections
+                      .map(
+                        (value) =>
+                            DropdownMenuItem(value: value, child: Text(value)),
+                      )
+                      .toList(),
+                  onChanged: (value) =>
+                      setLocal(() => section = value ?? section),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dialogContext, section),
+                child: const Text('Continue'),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Future<String?> _chooseTreasuryRejectionReason(String name) async {
+    final controller = TextEditingController();
+    try {
+      return await showDialog<String>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Reject Treasury application?'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Reject the application from $name?'),
+              const SizedBox(height: 8),
+              TextField(
+                controller: controller,
+                minLines: 2,
+                maxLines: 4,
+                decoration: const InputDecoration(
+                  labelText: 'Reason (optional)',
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: Theme.of(context).colorScheme.error,
+                foregroundColor: Theme.of(context).colorScheme.onError,
+              ),
+              onPressed: () =>
+                  Navigator.pop(dialogContext, controller.text.trim()),
+              child: const Text('Reject'),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      controller.dispose();
+    }
+  }
+
+  Future<void> _treasuryAction(
+    AdminAccountAction action,
+    Map<String, dynamic> row,
+  ) async {
+    final userId = row['user_id']?.toString();
+    if (userId == null) return;
+    final name = _nameOf(row);
+    if (action == AdminAccountAction.approve) {
+      final role = row['requested_role']?.toString();
+      if (!treasuryRoles.containsKey(role)) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('The requested Treasury role is invalid.'),
+          ),
+        );
+        return;
+      }
+      String? section;
+      if (role == 'atumiki') {
+        section = await _chooseTreasurySection(
+          name,
+          row['assigned_section']?.toString(),
+        );
+        if (section == null || !mounted) return;
+      }
+      await _confirmAndRun(
+        title: 'Approve Treasury application?',
+        message: role == 'atumiki'
+            ? 'Activate Treasury access for $name as Atumiki in section $section.'
+            : 'Activate Treasury access for $name as ${treasuryRoles[role]}.',
+        confirmLabel: 'Approve',
+        action: () => _client.rpc(
+          'admin_approve_treasury_application',
+          params: {'p_user_id': userId, 'p_section': section},
+        ),
+        successMessage: 'Treasury application approved.',
+      );
+    } else if (action == AdminAccountAction.reject) {
+      final reason = await _chooseTreasuryRejectionReason(name);
+      if (reason == null || !mounted) return;
+      await _confirmAndRun(
+        title: 'Reject Treasury application?',
+        message: 'This will reject the pending Treasury application for $name.',
+        confirmLabel: 'Reject',
+        destructive: true,
+        action: () => _client.rpc(
+          'admin_reject_treasury_application',
+          params: {
+            'p_user_id': userId,
+            'p_reason': reason.isEmpty ? null : reason,
+          },
+        ),
+        successMessage: 'Treasury application rejected.',
+      );
     }
   }
 
@@ -372,12 +522,30 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
   }
 
   static const _destinations = <(_Section, String, IconData, IconData)>[
-    (_Section.overview, 'Overview', Icons.dashboard_outlined,
-        Icons.dashboard_rounded),
-    (_Section.secretariat, 'Secretariat', Icons.badge_outlined,
-        Icons.badge_rounded),
-    (_Section.mediaTeam, 'Media Team', Icons.video_library_outlined,
-        Icons.video_library_rounded),
+    (
+      _Section.overview,
+      'Overview',
+      Icons.dashboard_outlined,
+      Icons.dashboard_rounded,
+    ),
+    (
+      _Section.secretariat,
+      'Secretariat',
+      Icons.badge_outlined,
+      Icons.badge_rounded,
+    ),
+    (
+      _Section.mediaTeam,
+      'Media Team',
+      Icons.video_library_outlined,
+      Icons.video_library_rounded,
+    ),
+    (
+      _Section.treasury,
+      'Treasury',
+      Icons.account_balance_outlined,
+      Icons.account_balance_rounded,
+    ),
   ];
 
   @override
@@ -395,7 +563,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
         actions: [
           if (_isOwner)
             IconButton(
-              tooltip: 'Refresh',
+              tooltip: 'Refresh access data',
               onPressed: _loading ? null : _load,
               icon: const Icon(Icons.refresh_rounded),
             ),
@@ -404,62 +572,59 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
       body: _checkingOwner
           ? const Center(child: CircularProgressIndicator())
           : !_isOwner
-              ? (_error != null
-                  ? AdminErrorState(message: _error!, onRetry: () {
+          ? (_error != null
+                ? AdminErrorState(
+                    message: _error!,
+                    onRetry: () {
                       setState(() {
                         _checkingOwner = true;
                         _error = null;
                       });
                       unawaited(_verifyOwner());
-                    })
-                  : AdminNotAuthorised(
-                      onBack: () => Navigator.of(context).pop()))
-              : _loading && _secretariat.isEmpty && _mediaTeam.isEmpty
-                  ? const Center(child: CircularProgressIndicator())
-                  : _error != null
-                      ? AdminErrorState(message: _error!, onRetry: _load)
-                      : LayoutBuilder(
-                          builder: (context, constraints) {
-                            final wide = constraints.maxWidth >= 900;
-                            final content = _buildSection(
-                              compact: constraints.maxWidth < 640,
-                            );
-                            if (wide) {
-                              return Row(
-                                children: [
-                                  _Sidebar(
-                                    selected: _section,
-                                    onSelect: _go,
-                                  ),
-                                  VerticalDivider(
-                                    width: 1,
-                                    color: colors.outlineVariant,
-                                  ),
-                                  Expanded(child: content),
-                                ],
-                              );
-                            }
-                            return Column(
-                              children: [
-                                Expanded(child: content),
-                                NavigationBar(
-                                  selectedIndex: _Section.values
-                                      .indexOf(_section),
-                                  onDestinationSelected: (i) =>
-                                      _go(_Section.values[i]),
-                                  destinations: [
-                                    for (final d in _destinations)
-                                      NavigationDestination(
-                                        icon: Icon(d.$3),
-                                        selectedIcon: Icon(d.$4),
-                                        label: d.$2,
-                                      ),
-                                  ],
-                                ),
-                              ],
-                            );
-                          },
-                        ),
+                    },
+                  )
+                : AdminNotAuthorised(onBack: () => Navigator.of(context).pop()))
+          : _loading &&
+                _secretariat.isEmpty &&
+                _mediaTeam.isEmpty &&
+                _treasuryApplications.isEmpty
+          ? const Center(child: CircularProgressIndicator())
+          : _error != null
+          ? AdminErrorState(message: _error!, onRetry: _load)
+          : LayoutBuilder(
+              builder: (context, constraints) {
+                final wide = constraints.maxWidth >= 900;
+                final content = _buildSection(
+                  compact: constraints.maxWidth < 640,
+                );
+                if (wide) {
+                  return Row(
+                    children: [
+                      _Sidebar(selected: _section, onSelect: _go),
+                      VerticalDivider(width: 1, color: colors.outlineVariant),
+                      Expanded(child: content),
+                    ],
+                  );
+                }
+                return Column(
+                  children: [
+                    Expanded(child: content),
+                    NavigationBar(
+                      selectedIndex: _Section.values.indexOf(_section),
+                      onDestinationSelected: (i) => _go(_Section.values[i]),
+                      destinations: [
+                        for (final d in _destinations)
+                          NavigationDestination(
+                            icon: Icon(d.$3),
+                            selectedIcon: Icon(d.$4),
+                            label: d.$2,
+                          ),
+                      ],
+                    ),
+                  ],
+                );
+              },
+            ),
     );
   }
 
@@ -473,10 +638,9 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
           mediaTeamStats: _mediaTeamStats,
           secretariatTotal: _total(_secretariatStats),
           mediaTeamTotal: _total(_mediaTeamStats),
-          sermonCount: _sermonCount,
-          recentSermons: _recentSermons,
           recentSecretariat: _recent(_secretariat),
           recentMediaTeam: _recent(_mediaTeam),
+          treasuryApplications: _treasuryApplications,
           stat: _stat,
           onReview: _go,
         );
@@ -495,12 +659,29 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
         body = AdminAccountsView(
           key: ValueKey('media-$_accountsFilter'),
           title: 'Media Team accounts',
-          description: 'Approve, reject and manage access for Media Team '
+          description:
+              'Approve, reject and manage access for Media Team '
               'members.',
           accounts: _mediaTeam,
           showRole: false,
           initialFilter: _accountsFilter,
           onAction: _mediaTeamAction,
+        );
+      case _Section.treasury:
+        body = AdminAccountsView(
+          key: ValueKey('treasury-$_accountsFilter'),
+          title: 'Treasury applications',
+          description:
+              'Review Treasury applications. Assigned sections shown for '
+              'pending Atumiki applications are requests; confirm the final '
+              'section during approval.',
+          accounts: _treasuryApplications,
+          showRole: true,
+          showSection: true,
+          allowAccountManagementActions: false,
+          pendingOnlyActions: true,
+          initialFilter: _accountsFilter,
+          onAction: _treasuryAction,
         );
     }
     return RefreshIndicator(
@@ -522,17 +703,17 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
     final dated = rows
         .where((row) => DateTime.tryParse('${row['created_at']}') != null)
         .toList();
-    dated.sort((a, b) => DateTime.parse('${b['created_at']}')
-        .compareTo(DateTime.parse('${a['created_at']}')));
+    dated.sort(
+      (a, b) =>
+          DateTime.parse('${b['created_at']}')
+              .compareTo(DateTime.parse('${a['created_at']}')),
+    );
     return dated.take(5).toList(growable: false);
   }
 }
 
 class _Sidebar extends StatelessWidget {
-  const _Sidebar({
-    required this.selected,
-    required this.onSelect,
-  });
+  const _Sidebar({required this.selected, required this.onSelect});
 
   final _Section selected;
   final void Function(_Section section, {String? filter}) onSelect;
@@ -552,9 +733,9 @@ class _Sidebar extends StatelessWidget {
               child: Text(
                 'WORKSPACE',
                 style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                      color: colors.onSurfaceVariant,
-                      letterSpacing: 1.4,
-                    ),
+                  color: colors.onSurfaceVariant,
+                  letterSpacing: 1.4,
+                ),
               ),
             ),
             for (final d in _AdminDashboardPageState._destinations)
@@ -583,10 +764,9 @@ class _Overview extends StatelessWidget {
     required this.mediaTeamStats,
     required this.secretariatTotal,
     required this.mediaTeamTotal,
-    required this.sermonCount,
-    required this.recentSermons,
     required this.recentSecretariat,
     required this.recentMediaTeam,
+    required this.treasuryApplications,
     required this.stat,
     required this.onReview,
   });
@@ -596,10 +776,9 @@ class _Overview extends StatelessWidget {
   final Map<String, dynamic> mediaTeamStats;
   final int secretariatTotal;
   final int mediaTeamTotal;
-  final int? sermonCount;
-  final List<Map<String, dynamic>> recentSermons;
   final List<Map<String, dynamic>> recentSecretariat;
   final List<Map<String, dynamic>> recentMediaTeam;
+  final List<Map<String, dynamic>> treasuryApplications;
   final int Function(Map<String, dynamic>, String) stat;
   final void Function(_Section section, {String? filter}) onReview;
 
@@ -607,6 +786,12 @@ class _Overview extends StatelessWidget {
   Widget build(BuildContext context) {
     final secPending = stat(secretariatStats, 'pending');
     final mediaPending = stat(mediaTeamStats, 'pending');
+    final treasuryPending = treasuryApplications
+        .where((row) => row['status'] == 'pending')
+        .length;
+    final treasuryActive = treasuryApplications
+        .where((row) => row['is_active'] == true)
+        .length;
 
     final metrics = <Widget>[
       AdminMetric(
@@ -620,36 +805,42 @@ class _Overview extends StatelessWidget {
         caption: '${stat(mediaTeamStats, 'active')} active',
       ),
       AdminMetric(
-        label: 'Awaiting approval',
-        value: '${secPending + mediaPending}',
-        caption: 'Across both teams',
+        label: 'Treasury applications',
+        value: '${treasuryApplications.length}',
+        caption: '$treasuryActive active',
       ),
-      if (sermonCount != null)
-        AdminMetric(
-          label: 'Sermons',
-          value: '$sermonCount',
-          caption: 'In the library',
-        ),
+      AdminMetric(
+        label: 'Awaiting approval',
+        value: '${secPending + mediaPending + treasuryPending}',
+        caption: 'Across all teams',
+      ),
     ];
 
-    final recentAccounts = [
-      ...recentSecretariat.map((r) => (r, 'Secretariat')),
-      ...recentMediaTeam.map((r) => (r, 'Media Team')),
-    ]..sort((a, b) => DateTime.parse('${b.$1['created_at']}')
-        .compareTo(DateTime.parse('${a.$1['created_at']}')));
+    final recentAccounts =
+        [
+          ...recentSecretariat.map((r) => (r, 'Secretariat')),
+          ...recentMediaTeam.map((r) => (r, 'Media Team')),
+          ...treasuryApplications.map((r) => (r, 'Treasury')),
+        ]..sort(
+          (a, b) =>
+              DateTime.parse('${b.$1['created_at']}')
+                  .compareTo(DateTime.parse('${a.$1['created_at']}')),
+        );
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         AdminSectionHeader(
-          title: 'Overview',
-          description: 'The current state of the congregationâ€s digital '
-              'platform.',
+          title: 'Access overview',
+          description:
+              'Manage church office access and review pending applications. '
+              'Treasury financial records are managed inside the Treasury '
+              'workspace only.',
         ),
         const SizedBox(height: 20),
         AdminPanel(
           title: 'Needs attention',
-          child: (secPending + mediaPending) == 0
+          child: (secPending + mediaPending + treasuryPending) == 0
               ? AdminEmpty(
                   icon: Icons.check_circle_outline_rounded,
                   message: 'No accounts are waiting for approval.',
@@ -658,7 +849,8 @@ class _Overview extends StatelessWidget {
                   children: [
                     if (secPending > 0)
                       _TaskRow(
-                        text: '$secPending Secretariat '
+                        text:
+                            '$secPending Secretariat '
                             '${secPending == 1 ? 'account' : 'accounts'} '
                             'awaiting approval',
                         onReview: () =>
@@ -666,11 +858,20 @@ class _Overview extends StatelessWidget {
                       ),
                     if (mediaPending > 0)
                       _TaskRow(
-                        text: '$mediaPending Media Team '
+                        text:
+                            '$mediaPending Media Team '
                             '${mediaPending == 1 ? 'account' : 'accounts'} '
                             'awaiting approval',
                         onReview: () =>
                             onReview(_Section.mediaTeam, filter: 'pending'),
+                      ),
+                    if (treasuryPending > 0)
+                      _TaskRow(
+                        text:
+                            '$treasuryPending Treasury '
+                            '${treasuryPending == 1 ? 'application is' : 'applications are'} awaiting approval',
+                        onReview: () =>
+                            onReview(_Section.treasury, filter: 'pending'),
                       ),
                   ],
                 ),
@@ -695,65 +896,24 @@ class _Overview extends StatelessWidget {
           },
         ),
         const SizedBox(height: 16),
-        LayoutBuilder(
-          builder: (context, constraints) {
-            final accountsPanel = AdminPanel(
-              title: 'Recent registrations',
-              padding: EdgeInsets.zero,
-              child: recentAccounts.isEmpty
-                  ? AdminEmpty(
-                      icon: Icons.person_outline_rounded,
-                      message: 'No registrations to show.',
-                    )
-                  : Column(
-                      children: [
-                        for (final (row, team) in recentAccounts.take(5))
-                          _ActivityRow(
-                            title: row['display_name']?.toString() ??
-                                'Unnamed',
-                            subtitle: team,
-                            trailing: adminDateLabel(row['created_at']),
-                          ),
-                      ],
-                    ),
-            );
-            final sermonsPanel = AdminPanel(
-              title: 'Recently added sermons',
-              padding: EdgeInsets.zero,
-              child: recentSermons.isEmpty
-                  ? AdminEmpty(
-                      icon: Icons.play_circle_outline_rounded,
-                      message: 'No sermons to show.',
-                    )
-                  : Column(
-                      children: [
-                        for (final row in recentSermons)
-                          _ActivityRow(
-                            title: row['title']?.toString() ?? 'Sermon',
-                            subtitle: 'Added to the library',
-                            trailing: adminDateLabel(row['created_at']),
-                          ),
-                      ],
-                    ),
-            );
-            if (constraints.maxWidth >= 760) {
-              return Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Expanded(child: accountsPanel),
-                  const SizedBox(width: 12),
-                  Expanded(child: sermonsPanel),
-                ],
-              );
-            }
-            return Column(
-              children: [
-                accountsPanel,
-                const SizedBox(height: 12),
-                sermonsPanel,
-              ],
-            );
-          },
+        AdminPanel(
+          title: 'Recent registrations',
+          padding: EdgeInsets.zero,
+          child: recentAccounts.isEmpty
+              ? AdminEmpty(
+                  icon: Icons.person_outline_rounded,
+                  message: 'No registrations to show.',
+                )
+              : Column(
+                  children: [
+                    for (final (row, team) in recentAccounts.take(6))
+                      _ActivityRow(
+                        title: row['display_name']?.toString() ?? 'Unnamed',
+                        subtitle: team,
+                        trailing: adminDateLabel(row['created_at']),
+                      ),
+                  ],
+                ),
         ),
       ],
     );
@@ -804,24 +964,28 @@ class _ActivityRow extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style:
-                        text.bodyMedium?.copyWith(fontWeight: FontWeight.w600)),
-                Text(subtitle,
-                    style: text.bodySmall
-                        ?.copyWith(color: colors.onSurfaceVariant)),
+                Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: text.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
+                ),
+                Text(
+                  subtitle,
+                  style: text.bodySmall?.copyWith(
+                    color: colors.onSurfaceVariant,
+                  ),
+                ),
               ],
             ),
           ),
           const SizedBox(width: 12),
-          Text(trailing,
-              style:
-                  text.bodySmall?.copyWith(color: colors.onSurfaceVariant)),
+          Text(
+            trailing,
+            style: text.bodySmall?.copyWith(color: colors.onSurfaceVariant),
+          ),
         ],
       ),
     );
   }
 }
-

@@ -35,11 +35,20 @@ abstract final class AppColors {
 }
 
 abstract final class AppRadii {
-  static const card = 20.0;
+  static const card = 18.0;
   static const field = 14.0;
   static const pill = 999.0;
   static const sheet = 28.0;
   static const dialog = 24.0;
+}
+
+abstract final class AppMotion {
+  static const tap = Duration(milliseconds: 220);
+  static const content = Duration(milliseconds: 360);
+  static const entrance = Duration(milliseconds: 1100);
+
+  static Duration duration(BuildContext context, Duration duration) =>
+      MediaQuery.of(context).disableAnimations ? Duration.zero : duration;
 }
 
 abstract final class AppSpacing {
@@ -73,7 +82,7 @@ abstract final class AppTheme {
           ? AppColors.darkBackground
           : AppColors.lightBackground,
       textTheme: textTheme,
-      splashFactory: InkSparkle.splashFactory,
+      splashFactory: InkRipple.splashFactory,
       visualDensity: VisualDensity.standard,
     );
 

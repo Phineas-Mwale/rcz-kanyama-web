@@ -3,7 +3,10 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../../core/app_error.dart';
 import '../../../theme/app_theme.dart';
+import '../data/whatsapp_invitation_service.dart';
+import '../domain/whatsapp_invitation.dart';
 import '../../congregation_history/data/congregation_history_repository.dart';
 import '../../congregation_history/domain/congregation_history_models.dart';
 import '../../congregation_history/presentation/congregation_history_detail_page.dart';
@@ -27,11 +30,15 @@ class MediaTeamDashboardPage extends StatefulWidget {
 class _MediaTeamDashboardPageState extends State<MediaTeamDashboardPage> {
   late final CongregationHistoryRepository _repository =
       CongregationHistoryRepository(Supabase.instance.client);
+  late final WhatsAppInvitationService _invitationService =
+      WhatsAppInvitationService(Supabase.instance.client);
   final TextEditingController _search = TextEditingController();
 
   List<CongregationHistoryEntry> _entries = const [];
+  WhatsAppInvitation? _invitation;
   bool _checkingAccess = true;
   bool _loading = true;
+  bool _loadingInvitation = true;
   bool _ordering = false;
   String? _accessError;
   String? _loadError;
@@ -58,7 +65,31 @@ class _MediaTeamDashboardPageState extends State<MediaTeamDashboardPage> {
   Future<void> _start() async {
     final authorised = await _verifyAccess();
     if (!authorised) return;
-    await _load();
+    await Future.wait([_load(), _loadInvitation()]);
+  }
+
+  Future<void> _loadInvitation() async {
+    if (mounted) setState(() => _loadingInvitation = true);
+    final invitation = await _invitationService.fetchInvitation();
+    if (!mounted) return;
+    setState(() {
+      _invitation = invitation;
+      _loadingInvitation = false;
+    });
+  }
+
+  Future<void> _changeInvitationLink() async {
+    final updated = await showDialog<WhatsAppInvitation>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => _WhatsAppInviteLinkDialog(
+        service: _invitationService,
+        initialInvitation: _invitation,
+      ),
+    );
+    if (updated == null || !mounted) return;
+    setState(() => _invitation = updated);
+    _message('WhatsApp group invitation updated.');
   }
 
   Future<bool> _verifyAccess({bool showSpinner = true}) async {
@@ -95,20 +126,13 @@ class _MediaTeamDashboardPageState extends State<MediaTeamDashboardPage> {
       }
       setState(() => _checkingAccess = false);
       return true;
-    } on PostgrestException catch (error) {
+    } catch (error, stackTrace) {
+      logAppError('Check Media Team dashboard access', error, stackTrace);
       if (!mounted) return false;
       setState(() {
         _checkingAccess = false;
-        _accessError = _friendlyError(error);
+        _accessError = friendlyErrorMessage(error);
       });
-      return false;
-    } catch (error) {
-      if (!mounted) return false;
-      setState(() {
-        _checkingAccess = false;
-        _accessError = 'Media Team access could not be checked. Check your connection and try again.';
-      });
-      debugPrint('Media Team dashboard access check failed: $error');
       return false;
     }
   }
@@ -141,18 +165,18 @@ class _MediaTeamDashboardPageState extends State<MediaTeamDashboardPage> {
         _loadError = null;
         _loading = false;
       });
-    } catch (error) {
+    } catch (error, stackTrace) {
+      logAppError('Load Media Team archive', error, stackTrace);
       if (!mounted) return;
       if (silent && _entries.isNotEmpty) {
         _message('The latest archive changes could not be loaded.');
       } else {
         setState(() {
           _loading = false;
-          _loadError = _friendlyError(error);
+          _loadError = friendlyErrorMessage(error);
         });
       }
       if (silent) setState(() => _loading = false);
-      debugPrint('Media Team archive load failed: $error');
     }
   }
 
@@ -161,34 +185,9 @@ class _MediaTeamDashboardPageState extends State<MediaTeamDashboardPage> {
   /// misleading partial list.
   Future<void> _refresh() async {
     final authorised = await _verifyAccess(showSpinner: false);
-    if (authorised) await _load();
-  }
-
-  String _friendlyError(Object error) {
-    if (error is PostgrestException) {
-      final message = error.message.toLowerCase();
-      if (error.code == 'PGRST205' ||
-          error.code == 'PGRST202' ||
-          message.contains('schema cache') ||
-          message.contains('could not find the table') ||
-          message.contains('could not find the function')) {
-        return 'The archive tables have not been created in Supabase yet. Ask the church administrator to run the corrective migration.';
-      }
-      if (error.code == '42703' || message.contains('does not exist')) {
-        return 'The archive database is out of date. Ask the church administrator to run the corrective migration.';
-      }
-      if (error.code == '42501' || message.contains('permission')) {
-        return 'This account does not have permission to manage the archive. Ask a church administrator to activate Media Team access.';
-      }
-      final trimmed = error.message.trim();
-      if (trimmed.isNotEmpty) {
-        return 'The archive could not be loaded: $trimmed';
-      }
+    if (authorised) {
+      await Future.wait([_load(), _loadInvitation()]);
     }
-    if (error is StorageException) {
-      return 'Archive photographs could not be loaded: ${error.message}';
-    }
-    return 'The archive could not be loaded. Check your internet connection and try again.';
   }
 
   void _message(String message) {
@@ -465,6 +464,15 @@ class _MediaTeamDashboardPageState extends State<MediaTeamDashboardPage> {
                           0,
                           (sum, entry) => sum + entry.photos.length,
                         ),
+                      ),
+                      const SizedBox(height: 16),
+                      _WhatsAppInvitationCard(
+                        invitation: _invitation,
+                        loading: _loadingInvitation,
+                        onChangeLink: _loadingInvitation
+                            ? null
+                            : _changeInvitationLink,
+                        onRetry: _loadingInvitation ? null : _loadInvitation,
                       ),
                       const SizedBox(height: 16),
                       _SearchField(controller: _search),
@@ -1203,6 +1211,330 @@ class _DashboardStateCard extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+class _WhatsAppInvitationCard extends StatelessWidget {
+  const _WhatsAppInvitationCard({
+    required this.invitation,
+    required this.loading,
+    required this.onChangeLink,
+    required this.onRetry,
+  });
+
+  final WhatsAppInvitation? invitation;
+  final bool loading;
+  final VoidCallback? onChangeLink;
+  final VoidCallback? onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final current = invitation;
+    final status = current?.status ?? WhatsAppInvitationStatus.unavailable;
+    final statusColor = switch (status) {
+      WhatsAppInvitationStatus.configured => colors.secondary,
+      WhatsAppInvitationStatus.notConfigured => colors.tertiary,
+      WhatsAppInvitationStatus.invalid => colors.error,
+      WhatsAppInvitationStatus.unavailable => colors.error,
+    };
+    return Card(
+      margin: EdgeInsets.zero,
+      clipBehavior: Clip.antiAlias,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Container(
+                  width: 42,
+                  height: 42,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF25D366).withValues(alpha: .14),
+                    borderRadius: BorderRadius.circular(13),
+                  ),
+                  child: const Icon(
+                    Icons.forum_rounded,
+                    color: Color(0xFF128C4A),
+                    size: 22,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'WhatsApp Group Invitation',
+                        style: Theme.of(context).textTheme.titleMedium
+                            ?.copyWith(fontWeight: FontWeight.w800),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        'The public link members and guests use to join the congregation WhatsApp group.',
+                        style: Theme.of(context).textTheme.bodySmall
+                            ?.copyWith(color: colors.onSurfaceVariant),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(13),
+              decoration: BoxDecoration(
+                color: colors.surfaceContainerHighest.withValues(alpha: .4),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: colors.outlineVariant),
+              ),
+              child: loading
+                  ? Row(
+                      children: [
+                        const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            'Checking the current invitation…',
+                            style: Theme.of(context).textTheme.bodySmall
+                                ?.copyWith(color: colors.onSurfaceVariant),
+                          ),
+                        ),
+                      ],
+                    )
+                  : Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 9,
+                                vertical: 4,
+                              ),
+                              decoration: BoxDecoration(
+                                color: statusColor.withValues(alpha: .13),
+                                borderRadius: BorderRadius.circular(99),
+                              ),
+                              child: Text(
+                                current?.statusLabel ?? 'Unavailable',
+                                style: TextStyle(
+                                  color: statusColor,
+                                  fontSize: 9,
+                                  fontWeight: FontWeight.w900,
+                                  letterSpacing: .6,
+                                ),
+                              ),
+                            ),
+                            Text(
+                              'Last updated: '
+                              '${current?.lastUpdatedLabel ?? 'Not recorded'}',
+                              style: Theme.of(context).textTheme.labelSmall
+                                  ?.copyWith(color: colors.onSurfaceVariant),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 9),
+                        if (current?.isConfigured == true) ...[
+                          Text(
+                            'CURRENT LINK',
+                            style: Theme.of(context).textTheme.labelSmall
+                                ?.copyWith(
+                                  color: colors.onSurfaceVariant,
+                                  fontWeight: FontWeight.w800,
+                                  letterSpacing: 1,
+                                  fontSize: 9,
+                                ),
+                          ),
+                          const SizedBox(height: 4),
+                          SelectableText(
+                            current!.url!,
+                            style: Theme.of(context).textTheme.bodyMedium
+                                ?.copyWith(
+                                  fontWeight: FontWeight.w700,
+                                  color: colors.onSurface,
+                                ),
+                          ),
+                        ] else
+                          Text(
+                            current?.message ??
+                                switch (status) {
+                                  WhatsAppInvitationStatus.notConfigured =>
+                                    'No invitation link is configured yet.',
+                                  WhatsAppInvitationStatus.invalid => 'The stored link is not a valid WhatsApp group invitation. Set a valid link.',
+                                  _ => 'The invitation link could not be loaded right now.',
+                                },
+                            style: Theme.of(context).textTheme.bodySmall
+                                ?.copyWith(
+                                  color: colors.onSurfaceVariant,
+                                  height: 1.4,
+                                ),
+                          ),
+                        if (status == WhatsAppInvitationStatus.unavailable &&
+                            onRetry != null) ...[
+                          const SizedBox(height: 6),
+                          TextButton.icon(
+                            onPressed: onRetry,
+                            icon: const Icon(Icons.refresh_rounded, size: 17),
+                            label: const Text('Try again'),
+                          ),
+                        ],
+                      ],
+                    ),
+            ),
+            const SizedBox(height: 12),
+            Align(
+              alignment: Alignment.centerRight,
+              child: FilledButton.tonalIcon(
+                onPressed: loading ? null : onChangeLink,
+                icon: const Icon(Icons.edit_rounded, size: 18),
+                label: const Text('Change Link'),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _WhatsAppInviteLinkDialog extends StatefulWidget {
+  const _WhatsAppInviteLinkDialog({
+    required this.service,
+    required this.initialInvitation,
+  });
+
+  final WhatsAppInvitationService service;
+  final WhatsAppInvitation? initialInvitation;
+
+  @override
+  State<_WhatsAppInviteLinkDialog> createState() =>
+      _WhatsAppInviteLinkDialogState();
+}
+
+class _WhatsAppInviteLinkDialogState extends State<_WhatsAppInviteLinkDialog> {
+  late final TextEditingController _controller;
+  bool _saving = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(
+      text: widget.initialInvitation?.isConfigured == true
+          ? widget.initialInvitation!.url!
+          : '',
+    );
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    if (_saving) return;
+    final validation = validateWhatsAppInviteLink(_controller.text);
+    if (!validation.isValid) {
+      setState(
+        () => _error =
+            validation.errorMessage ?? 'Enter a valid WhatsApp group link.',
+      );
+      return;
+    }
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    final result = await widget.service.saveInvitation(_controller.text);
+    if (!mounted) return;
+    if (!result.saved) {
+      setState(() {
+        _saving = false;
+        _error = result.errorMessage ?? 'The WhatsApp group invitation could not be saved. Please try again.';
+      });
+      return;
+    }
+    Navigator.of(context).pop(result.invitation);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return AlertDialog(
+      title: const Text('Change WhatsApp link'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Paste the current WhatsApp group invite link. Members and guests will see the new link without updating the app.',
+              style: Theme.of(context).textTheme.bodySmall
+                  ?.copyWith(color: colors.onSurfaceVariant, height: 1.45),
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              key: const ValueKey('whatsapp-invite-link-input'),
+              controller: _controller,
+              enabled: !_saving,
+              keyboardType: TextInputType.url,
+              textInputAction: TextInputAction.done,
+              autocorrect: false,
+              onSubmitted: (_) => _save(),
+              onChanged: (_) {
+                if (_error != null) setState(() => _error = null);
+              },
+              decoration: InputDecoration(
+                labelText: 'WhatsApp group invitation URL',
+                hintText: whatsAppInviteLinkExample,
+                prefixIcon: const Icon(Icons.link_rounded),
+                errorText: _error,
+                errorMaxLines: 3,
+                helperText:
+                    'Accepted format: https://chat.whatsapp.com/<invite code>',
+                helperMaxLines: 2,
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _saving ? null : () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: _saving ? null : _save,
+          child: _saving
+              ? const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SizedBox(
+                      width: 15,
+                      height: 15,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                    SizedBox(width: 8),
+                    Text('Saving…'),
+                  ],
+                )
+              : const Text('Save link'),
+        ),
+      ],
     );
   }
 }

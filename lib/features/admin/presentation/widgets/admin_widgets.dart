@@ -36,8 +36,18 @@ String adminDateLabel(Object? value) {
   final parsed = DateTime.tryParse(value?.toString() ?? '')?.toLocal();
   if (parsed == null) return '';
   const months = [
-    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+    'Jan',
+    'Feb',
+    'Mar',
+    'Apr',
+    'May',
+    'Jun',
+    'Jul',
+    'Aug',
+    'Sep',
+    'Oct',
+    'Nov',
+    'Dec',
   ];
   return '${parsed.day} ${months[parsed.month - 1]} ${parsed.year}';
 }
@@ -77,9 +87,8 @@ class AdminPanel extends StatelessWidget {
                   Expanded(
                     child: Text(
                       title!,
-                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                            fontWeight: FontWeight.w700,
-                          ),
+                      style: Theme.of(context).textTheme.titleSmall
+                          ?.copyWith(fontWeight: FontWeight.w700),
                     ),
                   ),
                   if (trailing != null) trailing!,
@@ -112,16 +121,14 @@ class AdminSectionHeader extends StatelessWidget {
       children: [
         Text(
           title,
-          style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                fontWeight: FontWeight.w700,
-              ),
+          style: Theme.of(context).textTheme.titleLarge
+              ?.copyWith(fontWeight: FontWeight.w700),
         ),
         const SizedBox(height: 4),
         Text(
           description,
-          style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                color: colors.onSurfaceVariant,
-              ),
+          style: Theme.of(context).textTheme.bodyMedium
+              ?.copyWith(color: colors.onSurfaceVariant),
         ),
       ],
     );
@@ -192,10 +199,8 @@ class AdminStatus extends StatelessWidget {
         const SizedBox(width: 6),
         Text(
           adminStatusLabel(status),
-          style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                color: color,
-                fontWeight: FontWeight.w600,
-              ),
+          style: Theme.of(context).textTheme.labelMedium
+              ?.copyWith(color: color, fontWeight: FontWeight.w600),
         ),
       ],
     );
@@ -221,9 +226,8 @@ class AdminEmpty extends StatelessWidget {
             Text(
               message,
               textAlign: TextAlign.center,
-              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                    color: colors.onSurfaceVariant,
-                  ),
+              style: Theme.of(context).textTheme.bodyMedium
+                  ?.copyWith(color: colors.onSurfaceVariant),
             ),
           ],
         ),
@@ -246,8 +250,10 @@ class AdminNotAuthorised extends StatelessWidget {
           children: [
             const Icon(Icons.lock_outline_rounded, size: 32),
             const SizedBox(height: 12),
-            Text('Not authorised',
-                style: Theme.of(context).textTheme.titleMedium),
+            Text(
+              'Not authorised',
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
             const SizedBox(height: 6),
             const Text(
               'This dashboard is available only to the authorised owner.',

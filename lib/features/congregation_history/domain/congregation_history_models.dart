@@ -29,7 +29,11 @@ String historyCategoryToDatabaseValue(String category) {
     case 'other':
       return 'other';
     default:
-      throw ArgumentError.value(category, 'category', 'Unknown history category');
+      throw ArgumentError.value(
+        category,
+        'category',
+        'Unknown history category',
+      );
   }
 }
 
@@ -210,7 +214,9 @@ class CongregationHistoryEntry {
     return CongregationHistoryEntry(
       id: json['id']?.toString() ?? '',
       title: json['title']?.toString() ?? '',
-      category: historyCategoryFromDatabaseValue(json['category']?.toString() ?? 'other'),
+      category: historyCategoryFromDatabaseValue(
+        json['category']?.toString() ?? 'other',
+      ),
       personName: json['person_name']?.toString(),
       position: json['position']?.toString(),
       startYear: _asInt(json['start_year']),

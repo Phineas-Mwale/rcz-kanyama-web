@@ -81,6 +81,42 @@ class BibleBookmark {
   };
 }
 
+@immutable
+class BibleReadingPosition {
+  const BibleReadingPosition({
+    required this.translationId,
+    required this.bookId,
+    required this.bookName,
+    required this.chapter,
+    required this.updatedAt,
+  });
+
+  final String translationId;
+  final String bookId;
+  final String bookName;
+  final int chapter;
+  final DateTime updatedAt;
+
+  factory BibleReadingPosition.fromJson(Map<String, dynamic> json) =>
+      BibleReadingPosition(
+        translationId: json['translationId'] as String? ?? '',
+        bookId: json['bookId'] as String? ?? '',
+        bookName: json['bookName'] as String? ?? '',
+        chapter: (json['chapter'] as num?)?.toInt() ?? 1,
+        updatedAt:
+            DateTime.tryParse(json['updatedAt'] as String? ?? '') ??
+            DateTime.now(),
+      );
+
+  Map<String, dynamic> toJson() => {
+    'translationId': translationId,
+    'bookId': bookId,
+    'bookName': bookName,
+    'chapter': chapter,
+    'updatedAt': updatedAt.toIso8601String(),
+  };
+}
+
 /// Offline, translation-aware highlights and bookmarks for the Bible reader.
 ///
 /// Uses SharedPreferences so both Android and Flutter Web work without any
@@ -94,6 +130,7 @@ class BibleReaderStore extends ChangeNotifier {
 
   static const String highlightsKey = 'bible_verse_highlights_v2';
   static const String bookmarksKey = 'bible_verse_bookmarks_v1';
+  static const String readingPositionKey = 'bible_reading_position_v1';
 
   /// Previously used by an early reading build. Imported once, never deleted.
   static const String legacyHighlightsKey = 'bible_highlights';
@@ -104,6 +141,7 @@ class BibleReaderStore extends ChangeNotifier {
 
   final Set<String> _highlightKeys = <String>{};
   final List<BibleBookmark> _bookmarks = <BibleBookmark>[];
+  BibleReadingPosition? _readingPosition;
 
   Future<void> ensureLoaded() {
     if (_loaded) return Future<void>.value();
@@ -166,9 +204,50 @@ class BibleReaderStore extends ChangeNotifier {
     }
 
     _sortBookmarks();
+
+    final rawPosition = _preferences!.getString(readingPositionKey);
+    if (rawPosition != null && rawPosition.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(rawPosition);
+        if (decoded is Map) {
+          _readingPosition = BibleReadingPosition.fromJson(
+            Map<String, dynamic>.from(decoded),
+          );
+        }
+      } catch (error) {
+        debugPrint('Saved Bible reading position could not be read: $error');
+      }
+    }
+
     _loaded = true;
     _loading = null;
     notifyListeners();
+  }
+
+  BibleReadingPosition? get readingPosition => _readingPosition;
+
+  /// Remembers the last chapter the person opened. Missing translations or
+  /// books are handled by the caller, so this stays a pure local note.
+  Future<void> saveReadingPosition({
+    required String translationId,
+    required String bookId,
+    required String bookName,
+    required int chapter,
+  }) async {
+    await ensureLoaded();
+    final position = BibleReadingPosition(
+      translationId: translationId,
+      bookId: bookId,
+      bookName: bookName,
+      chapter: chapter,
+      updatedAt: DateTime.now(),
+    );
+    _readingPosition = position;
+    _preferences ??= await SharedPreferences.getInstance();
+    await _preferences!.setString(
+      readingPositionKey,
+      jsonEncode(position.toJson()),
+    );
   }
 
   bool isHighlighted(VerseReference reference) =>

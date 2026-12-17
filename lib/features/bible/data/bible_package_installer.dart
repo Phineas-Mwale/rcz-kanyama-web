@@ -6,6 +6,7 @@ import 'package:crypto/crypto.dart';
 import '../domain/bible_content_store.dart';
 import 'bible_catalog_service.dart';
 import 'bible_local_store.dart';
+import 'bundled_niv.dart';
 
 class BiblePackageInstallerImpl implements BiblePackageInstaller {
   BiblePackageInstallerImpl({required this._catalog, required this._store});
@@ -109,6 +110,12 @@ class BiblePackageInstallerImpl implements BiblePackageInstaller {
   }
 
   @override
-  Future<void> uninstall(String translationId) =>
-      _store.removeTranslation(translationId);
+  Future<void> uninstall(String translationId) {
+    if (translationId == BundledNiv.translationId) {
+      throw UnsupportedError(
+        'The bundled NIV is always available offline and cannot be removed.',
+      );
+    }
+    return _store.removeTranslation(translationId);
+  }
 }

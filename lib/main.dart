@@ -1,56 +1,48 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:excel/excel.dart' hide Border, TextSpan;
 import 'package:flutter/foundation.dart' show kDebugMode, kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_quill/flutter_quill.dart'
     show FlutterQuillLocalizations;
-import 'package:image_picker/image_picker.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter/services.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
-import 'package:uuid/uuid.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 import 'package:youtube_player_iframe/youtube_player_iframe.dart';
 
 import 'supabase_config.dart';
+import 'core/app_error.dart';
+import 'core/member_reconnection.dart';
+import 'core/member_registration.dart';
+import 'core/member_startup.dart';
+import 'features/admin/presentation/admin_dashboard_page.dart';
 import 'features/bible/data/bible_download_manager.dart';
 import 'features/bible/presentation/bible_home_page.dart';
 import 'features/congregation_history/presentation/congregation_history_page.dart';
+import 'features/media_team/data/whatsapp_invitation_service.dart';
+import 'features/media_team/domain/whatsapp_invitation.dart';
 import 'features/media_team/presentation/media_team_access_page.dart';
-import 'features/admin/presentation/admin_dashboard_page.dart';
+import 'features/members/data/member_recovery_service.dart';
+import 'features/members/domain/member_sections.dart';
 import 'features/members/domain/zambian_phone.dart';
+import 'features/members/presentation/member_recovery_page.dart';
 import 'features/notices/notice_read_service.dart';
+import 'features/secretariat/presentation/secretariat_dashboard_page.dart';
 import 'features/notes/data/notes_repository.dart';
 import 'features/notes/domain/note.dart';
 import 'features/notes/presentation/note_editor_page.dart';
 import 'features/notes/presentation/note_view_page.dart';
+import 'features/sermons/presentation/sermons_layout.dart';
+import 'features/treasury/presentation/treasury_access_page.dart';
+import 'features/treasury/presentation/treasury_member_page.dart';
 import 'theme/app_theme.dart';
 
-const _sections = [
-  'A1',
-  'A2',
-  'A3',
-  'B1',
-  'B2',
-  'B3',
-  'C1',
-  'C2',
-  'C3',
-  'D1',
-  'D2',
-  'D3',
-  'E1',
-  'E2',
-  'F1',
-  'F2',
-  'F3',
-];
+const _sections = memberSections;
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -63,45 +55,30 @@ Future<void> main() async {
 }
 
 class RczKanyamaApp extends StatefulWidget {
-  const RczKanyamaApp({required this.preferences, super.key});
+  const RczKanyamaApp({
+    required this.preferences,
+    this.recoveryService,
+    super.key,
+  });
 
   final SharedPreferences preferences;
+  final MemberRecoveryService? recoveryService;
 
   @override
   State<RczKanyamaApp> createState() => _RczKanyamaAppState();
 }
 
-class _MemberRegistrationResult {
-  const _MemberRegistrationResult({required this.status, this.deviceId});
+enum _ProfileSaveMode { newMember, guestConversion, profileUpdate }
 
-  factory _MemberRegistrationResult.fromResponse(dynamic response) {
-    if (response is! Map) {
-      throw StateError('The member registration response was invalid.');
-    }
-
-    final values = Map<String, dynamic>.from(response);
-    final status = values['status']?.toString();
-    if (status != 'member_registered' && status != 'member_reconnected') {
-      throw StateError('The member registration response was incomplete.');
-    }
-
-    return _MemberRegistrationResult(
-      status: status!,
-      deviceId: values['device_id']?.toString(),
-    );
-  }
-
-  final String status;
-  final String? deviceId;
-}
-
-class _MemberRecoveryPending implements Exception {}
-
-class _SecretariatReviewRequired implements Exception {
-  const _SecretariatReviewRequired();
-}
+enum _ExistingMemberChoice { none, recovery, registerNew }
 
 class _RczKanyamaAppState extends State<RczKanyamaApp> {
+  late final MemberRecoveryService _recovery =
+      widget.recoveryService ??
+      MemberRecoveryService(
+        client: Supabase.instance.client,
+        preferences: widget.preferences,
+      );
   final _navigatorKey = GlobalKey<NavigatorState>();
   late bool _isDark = widget.preferences.getBool('dark_mode') ?? false;
   late double _textScale =
@@ -112,17 +89,27 @@ class _RczKanyamaAppState extends State<RczKanyamaApp> {
   late bool _isGuest = widget.preferences.getBool('is_guest') ?? false;
   bool _registeringAsMember = false;
   bool _showFirstWelcome = false;
-  bool _validatingCachedMember = false;
 
   bool get _hasProfile =>
       !_isGuest && _name != null && _section != null && _phone != null;
 
+  bool get _hasAuthSession {
+    try {
+      return Supabase.instance.client.auth.currentSession != null;
+    } catch (_) {
+      return false;
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    // Supabase.initialize() has already restored the persisted auth session
+    // before runApp(). A cached member profile routes straight into the app;
+    // reconciliation happens quietly in the background and can never clear the
+    // profile, sign the member out or downgrade them to a guest.
     if (_hasProfile) {
-      _validatingCachedMember = true;
-      unawaited(_restoreCachedMember());
+      unawaited(_reconcileCachedMemberInBackground());
     }
     if (_isGuest &&
         !(widget.preferences.getBool('first_welcome_seen') ?? false)) {
@@ -131,61 +118,29 @@ class _RczKanyamaAppState extends State<RczKanyamaApp> {
     unawaited(_prepareBibleDownloads());
   }
 
-  Future<void> _restoreCachedMember() async {
-    final name = _name!;
-    final phone = _phone!;
-    final section = _section!;
-    try {
-      final result = await _syncMember(name, phone, section);
-      if (result.deviceId != null) {
-        await widget.preferences.setString('device_id', result.deviceId!);
-      }
-    } on PostgrestException catch (error) {
-      debugPrint(
-        'Cached member profile requires verification: ${error.message}',
-      );
-      if (_isRecoveryMarker(error)) {
-        try {
-          await _requestMemberRecovery(name, phone, section);
-        } on PostgrestException catch (requestError) {
-          debugPrint(
-            'Member recovery request could not be saved: $requestError',
-          );
-        } on StateError catch (requestError) {
-          debugPrint(
-            'Member recovery request could not be saved: $requestError',
-          );
-        } on AuthException catch (requestError) {
-          debugPrint(
-            'Member recovery request authentication failed: $requestError',
-          );
-        }
-      }
-      await _switchToGuestAfterRestore();
-    } on AuthException catch (error) {
-      debugPrint('Cached member authentication could not be verified: $error');
-      await _switchToGuestAfterRestore();
-    } catch (error) {
-      debugPrint('Cached member profile could not be verified: $error');
-      await _switchToGuestAfterRestore();
-    } finally {
-      if (mounted) setState(() => _validatingCachedMember = false);
-    }
-  }
-
-  Future<void> _switchToGuestAfterRestore() async {
-    try {
-      await _enterGuest();
-    } on PostgrestException catch (error) {
-      debugPrint('Guest session could not be recorded: $error');
-      await _setGuestLocally();
-    } on AuthException catch (error) {
-      debugPrint('Guest authentication could not be started: $error');
-      await _setGuestLocally();
-    } on StateError catch (error) {
-      debugPrint('Guest session could not be created: $error');
-      await _setGuestLocally();
-    }
+  /// Non-destructive background reconciliation for a cached member.
+  ///
+  /// Never calls `register_member`, never creates an anonymous session, never
+  /// clears local state on network or expired-session errors. It only applies
+  /// authoritative details when the server confirms an approved recovery.
+  Future<void> _reconcileCachedMemberInBackground() async {
+    // The service refreshes/reuses the restored session and never creates a
+    // new identity or clears cached details when reconciliation fails.
+    final profile = await _recovery.reconcileCachedMember();
+    if (profile == null || !mounted) return;
+    final changed =
+        profile.name != _name ||
+        profile.phone != _phone ||
+        profile.section != _section ||
+        profile.deviceId != widget.preferences.getString('device_id');
+    if (!changed) return;
+    setState(() {
+      _name = profile.name;
+      _phone = profile.phone;
+      _section = profile.section;
+      _isGuest = false;
+      _registeringAsMember = false;
+    });
   }
 
   Future<void> _setGuestLocally() async {
@@ -214,46 +169,62 @@ class _RczKanyamaAppState extends State<RczKanyamaApp> {
     }
   }
 
-  Future<void> _saveProfile(String name, String phone, String section) async {
-    final isFirstRegistration = !_hasProfile && !_isGuest;
-    _MemberRegistrationResult result;
+  Future<void> _saveProfile(
+    String name,
+    String phone,
+    String section, {
+    bool confirmNewMember = false,
+  }) async {
+    final mode = _hasProfile
+        ? _ProfileSaveMode.profileUpdate
+        : _isGuest
+        ? _ProfileSaveMode.guestConversion
+        : _ProfileSaveMode.newMember;
+    final isFirstRegistration = mode == _ProfileSaveMode.newMember;
+    final wasGuest = _isGuest;
+    final normalizedName = name.trim();
+    final String normalizedPhone;
     try {
-      result = await _registerOrRecover(name, phone, section);
-    } on _MemberRecoveryPending {
-      if (!_hasProfile) {
-        await _enterGuest();
-        return;
-      }
-      throw const _SecretariatReviewRequired();
+      normalizedPhone = normalizeZambianPhone(phone);
+    } on FormatException catch (error) {
+      throw AppMessageException(error.message);
     }
 
-    await widget.preferences.setString('member_name', name);
-    await widget.preferences.setString('member_phone', phone);
-    await widget.preferences.setString('member_section', section);
-    if (result.deviceId != null) {
-      await widget.preferences.setString('device_id', result.deviceId!);
-    }
-    await widget.preferences.remove('is_guest');
-    if (_isGuest) {
-      final userId = Supabase.instance.client.auth.currentUser?.id;
-      if (userId != null) {
-        try {
-          await Supabase.instance.client
-              .from('guest_sessions')
-              .update({
-                'converted_at': DateTime.now().toUtc().toIso8601String(),
-              })
-              .eq('user_id', userId);
-        } catch (error) {
-          debugPrint('Guest session conversion could not be recorded: $error');
-        }
+    final MemberRegistrationResult result;
+    try {
+      result = await _recovery.registerMember(
+        name: normalizedName,
+        phone: normalizedPhone,
+        section: section,
+        confirmNewMember: confirmNewMember,
+      );
+    } on MemberExistingRecordDetected {
+      // Existing-account recovery is a separate flow. Editing an existing
+      // profile that conflicts with another record needs Secretariat review;
+      // new registration and guest conversion surface the explicit choice in
+      // the onboarding UI instead of calling recovery automatically.
+      if (mode == _ProfileSaveMode.profileUpdate) {
+        throw const MemberSecretariatReviewRequired();
       }
+      rethrow;
+    }
+
+    // Only report success and save the profile after Supabase Auth succeeded
+    // and `register_member` linked the member record (auth + member linking).
+    await _recovery.saveMemberProfile(
+      name: normalizedName,
+      phone: normalizedPhone,
+      section: section,
+      deviceId: result.deviceId,
+    );
+    if (wasGuest) {
+      await _recovery.recordGuestConversion();
     }
 
     if (!mounted) return;
     setState(() {
-      _name = name;
-      _phone = phone;
+      _name = normalizedName;
+      _phone = normalizedPhone;
       _section = section;
       _isGuest = false;
       _registeringAsMember = false;
@@ -263,196 +234,29 @@ class _RczKanyamaAppState extends State<RczKanyamaApp> {
     });
   }
 
-  Future<_MemberRegistrationResult> _registerOrRecover(
-    String name,
-    String phone,
-    String section,
-  ) async {
-    try {
-      return await _syncMember(name, phone, section);
-    } on PostgrestException catch (error) {
-      if (_isVerificationRequired(error)) {
-        final verified = await _requestPhoneVerification(phone);
-        if (verified) {
-          try {
-            return await _syncMember(name, phone, section);
-          } on PostgrestException catch (retryError) {
-            if (!_isRecoveryMarker(retryError)) rethrow;
-          }
-        }
-        await _requestMemberRecovery(name, phone, section);
-        throw _MemberRecoveryPending();
-      }
-
-      if (_isSecretariatReviewRequired(error)) {
-        await _requestMemberRecovery(name, phone, section);
-        throw _MemberRecoveryPending();
-      }
-
-      rethrow;
-    }
-  }
-
-  bool _isVerificationRequired(PostgrestException error) =>
-      error.message.contains('MEMBER_VERIFICATION_REQUIRED');
-
-  bool _isSecretariatReviewRequired(PostgrestException error) =>
-      error.message.contains('MEMBER_SECRETARIAT_REVIEW');
-
-  bool _isRecoveryMarker(PostgrestException error) =>
-      _isVerificationRequired(error) || _isSecretariatReviewRequired(error);
-
-  Future<void> _requestMemberRecovery(
-    String name,
-    String phone,
-    String section,
-  ) async {
-    final deviceId =
-        widget.preferences.getString('device_id') ?? const Uuid().v4();
-    await widget.preferences.setString('device_id', deviceId);
-    final response = await Supabase.instance.client.rpc(
-      'request_member_recovery',
-      params: {
-        'p_device_id': deviceId,
-        'p_name': name,
-        'p_phone': phone,
-        'p_section': section,
-      },
+  /// Immediately restores an existing membership and switches the app to the
+  /// member experience once the database reconnection succeeds.
+  Future<void> _recoverMember(String name, String phone, String section) async {
+    final profile = await _recovery.reconnectMemberDirect(
+      name: name,
+      phone: phone,
+      section: section,
     );
-    if (response is! Map ||
-        Map<String, dynamic>.from(response)['status'] != 'pending') {
-      throw StateError('The member recovery request was not accepted.');
-    }
-  }
-
-  Future<bool> _requestPhoneVerification(String phone) async {
-    final client = Supabase.instance.client;
-    final e164Phone = zambianPhoneToE164(phone);
-    try {
-      await client.auth.updateUser(UserAttributes(phone: e164Phone));
-    } on AuthException catch (error) {
-      debugPrint('Phone verification could not start: ${error.message}');
-      return false;
-    }
-
-    final dialogContext = _navigatorKey.currentContext;
-    if (!mounted || dialogContext == null || !dialogContext.mounted) {
-      return false;
-    }
-
-    final codeController = TextEditingController();
-    var verifying = false;
-    String? errorMessage;
-    try {
-      return await showDialog<bool>(
-            context: dialogContext,
-            barrierDismissible: false,
-            builder: (context) => StatefulBuilder(
-              builder: (context, setDialogState) => AlertDialog(
-                title: const Text('Verify your phone'),
-                content: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text('Enter the SMS code sent to $e164Phone.'),
-                    const SizedBox(height: 12),
-                    TextField(
-                      controller: codeController,
-                      keyboardType: TextInputType.number,
-                      inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                      maxLength: 6,
-                      decoration: const InputDecoration(
-                        labelText: 'Verification code',
-                      ),
-                    ),
-                    if (errorMessage != null)
-                      Text(
-                        errorMessage!,
-                        style: TextStyle(
-                          color: Theme.of(context).colorScheme.error,
-                        ),
-                      ),
-                  ],
-                ),
-                actions: [
-                  TextButton(
-                    onPressed: verifying
-                        ? null
-                        : () => Navigator.of(context).pop(false),
-                    child: const Text('Continue as guest'),
-                  ),
-                  FilledButton(
-                    onPressed: verifying
-                        ? null
-                        : () async {
-                            final code = codeController.text.trim();
-                            if (!RegExp(r'^\d{6}$').hasMatch(code)) {
-                              setDialogState(
-                                () => errorMessage =
-                                    'Enter the 6-digit code from the SMS.',
-                              );
-                              return;
-                            }
-                            setDialogState(() {
-                              verifying = true;
-                              errorMessage = null;
-                            });
-                            try {
-                              await client.auth.verifyOTP(
-                                phone: e164Phone,
-                                token: code,
-                                type: OtpType.phoneChange,
-                              );
-                              if (context.mounted) {
-                                Navigator.of(context).pop(true);
-                              }
-                            } on AuthException catch (error) {
-                              setDialogState(
-                                () => errorMessage = 'The code could not be verified. Check it and try again.',
-                              );
-                              debugPrint(
-                                'Phone verification failed: ${error.message}',
-                              );
-                            } finally {
-                              if (context.mounted) {
-                                setDialogState(() => verifying = false);
-                              }
-                            }
-                          },
-                    child: verifying
-                        ? const SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Text('Verify'),
-                  ),
-                ],
-              ),
-            ),
-          ) ??
-          false;
-    } finally {
-      codeController.dispose();
-    }
+    if (!mounted) return;
+    setState(() {
+      _name = profile.name;
+      _phone = profile.phone;
+      _section = profile.section;
+      _isGuest = false;
+      _registeringAsMember = false;
+      _showFirstWelcome = false;
+    });
   }
 
   Future<void> _enterGuest() async {
-    final client = Supabase.instance.client;
-    if (client.auth.currentSession == null) {
-      await client.auth.signInAnonymously();
-    }
-    final userId = client.auth.currentUser?.id;
-    if (userId == null) {
-      throw StateError('A guest session could not be created.');
-    }
-    await client
-        .from('guest_sessions')
-        .upsert(
-          {'user_id': userId},
-          onConflict: 'user_id',
-          ignoreDuplicates: true,
-        );
+    // Reuse the existing authenticated identity (for example an existing guest
+    // or a restored session) instead of creating another anonymous account.
+    await _recovery.enterGuest();
     await _setGuestLocally();
   }
 
@@ -463,96 +267,6 @@ class _RczKanyamaAppState extends State<RczKanyamaApp> {
   Future<void> _completeFirstWelcome() async {
     await widget.preferences.setBool('first_welcome_seen', true);
     if (mounted) setState(() => _showFirstWelcome = false);
-  }
-
-  Future<_MemberRegistrationResult> _syncMember(
-    String name,
-    String phone,
-    String section,
-  ) async {
-    final client = Supabase.instance.client;
-
-    if (client.auth.currentSession == null) {
-      await client.auth.signInAnonymously();
-    }
-
-    final deviceId =
-        widget.preferences.getString('device_id') ?? const Uuid().v4();
-
-    await widget.preferences.setString('device_id', deviceId);
-
-    final response = await client.rpc(
-      'register_member',
-      params: {
-        'p_device_id': deviceId,
-        'p_name': name,
-        'p_phone': phone,
-        'p_section': section,
-        'p_app_version': '1.0.0',
-      },
-    );
-
-    return _MemberRegistrationResult.fromResponse(response);
-  }
-
-  Future<Map<String, dynamic>> _getMemberRecoveryStatus() async {
-    final response = await Supabase.instance.client.rpc(
-      'get_member_recovery_status',
-    );
-    if (response is! Map) {
-      throw StateError('The member recovery status response was invalid.');
-    }
-    return Map<String, dynamic>.from(response);
-  }
-
-  Future<void> _applyApprovedMember(Map<String, dynamic> response) async {
-    final name = response['name']?.toString();
-    final phone = response['phone']?.toString();
-    final section = response['section']?.toString();
-    final deviceId = response['device_id']?.toString();
-    if (name == null || phone == null || section == null || deviceId == null) {
-      throw StateError('The verified member profile was incomplete.');
-    }
-
-    await widget.preferences.setString('member_name', name);
-    await widget.preferences.setString('member_phone', phone);
-    await widget.preferences.setString('member_section', section);
-    await widget.preferences.setString('device_id', deviceId);
-    await widget.preferences.remove('is_guest');
-    if (!mounted) return;
-    setState(() {
-      _name = name;
-      _phone = phone;
-      _section = section;
-      _isGuest = false;
-      _registeringAsMember = false;
-    });
-  }
-
-  Future<String> _checkMemberStatus() async {
-    try {
-      final response = await _getMemberRecoveryStatus();
-      switch (response['status']) {
-        case 'approved':
-          await _applyApprovedMember(response);
-          return 'Your membership has been verified.';
-        case 'pending':
-          return 'The Secretariat is reviewing your request. You can continue using the app as a guest.';
-        case 'rejected':
-          return 'The request was not approved. Please contact the Secretariat; guest access remains available.';
-        default:
-          return 'There is no pending recovery request for this app account.';
-      }
-    } on PostgrestException catch (error) {
-      debugPrint('Member recovery status could not load: $error');
-      return 'Could not check your status. Please try again when connected.';
-    } on AuthException catch (error) {
-      debugPrint('Member recovery status authentication failed: $error');
-      return 'Could not check your status. Please try again when connected.';
-    } on StateError catch (error) {
-      debugPrint('Member recovery status was invalid: $error');
-      return 'Could not check your status. Please try again later.';
-    }
   }
 
   void _toggleTheme() {
@@ -568,6 +282,15 @@ class _RczKanyamaAppState extends State<RczKanyamaApp> {
 
   @override
   Widget build(BuildContext context) {
+    final startup = MemberStartupState(
+      hasCachedMember: _hasProfile,
+      isGuest: _isGuest,
+      hasAuthSession: _hasAuthSession,
+      reconciliationFailed: false,
+      showFirstWelcome: _showFirstWelcome,
+      registeringAsMember: _registeringAsMember,
+    );
+    final screen = startup.screen;
     return MaterialApp(
       navigatorKey: _navigatorKey,
       title: 'RCZ - Kanyama',
@@ -586,13 +309,16 @@ class _RczKanyamaAppState extends State<RczKanyamaApp> {
             .copyWith(textScaler: TextScaler.linear(_textScale)),
         child: child!,
       ),
-      home: _showFirstWelcome
+      home: screen == AppStartupScreen.firstWelcome
           ? _FirstWelcomePage(onContinue: _completeFirstWelcome)
-          : _validatingCachedMember
-          ? const Scaffold(body: Center(child: CircularProgressIndicator()))
-          : _registeringAsMember
-          ? OnboardingScreen(onComplete: _saveProfile, onGuest: _enterGuest)
-          : _hasProfile || _isGuest
+          : screen == AppStartupScreen.registration
+          ? OnboardingScreen(
+              onComplete: _saveProfile,
+              onGuest: _enterGuest,
+              onRecover: _recoverMember,
+            )
+          : screen == AppStartupScreen.member ||
+                screen == AppStartupScreen.guest
           ? MainShell(
               name: _isGuest ? 'Guest' : _name!,
               section: _isGuest ? '' : _section!,
@@ -600,13 +326,17 @@ class _RczKanyamaAppState extends State<RczKanyamaApp> {
               isGuest: _isGuest,
               onSaveProfile: _saveProfile,
               onBecomeMember: _startMemberRegistration,
-              onCheckMemberStatus: _checkMemberStatus,
+              onRecover: _recoverMember,
               preferences: widget.preferences,
               isDark: _isDark,
               onToggleTheme: _toggleTheme,
               onTextScaleChanged: _setTextScale,
             )
-          : OnboardingScreen(onComplete: _saveProfile, onGuest: _enterGuest),
+          : OnboardingScreen(
+              onComplete: _saveProfile,
+              onGuest: _enterGuest,
+              onRecover: _recoverMember,
+            ),
     );
   }
 }
@@ -615,12 +345,22 @@ class OnboardingScreen extends StatefulWidget {
   const OnboardingScreen({
     required this.onComplete,
     required this.onGuest,
+    required this.onRecover,
     super.key,
   });
 
-  final Future<void> Function(String name, String phone, String section)
+  final Future<void> Function(
+    String name,
+    String phone,
+    String section, {
+    bool confirmNewMember,
+  })
   onComplete;
   final Future<void> Function() onGuest;
+
+  /// Immediate existing-membership recovery using the recovery screen.
+  final Future<void> Function(String name, String phone, String section)
+  onRecover;
 
   @override
   State<OnboardingScreen> createState() => _OnboardingScreenState();
@@ -638,12 +378,10 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     setState(() => _saving = true);
     try {
       await widget.onGuest();
-    } catch (error) {
-      debugPrint('Guest session could not be started: $error');
+    } catch (error, stackTrace) {
+      logAppError('Start guest session', error, stackTrace);
       if (mounted) {
-        _showMessage(
-          'Guest access could not be started. Please check your connection and try again.',
-        );
+        _showMessage(memberReconnectionErrorMessage(error));
       }
     } finally {
       if (mounted) setState(() => _saving = false);
@@ -657,15 +395,25 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     super.dispose();
   }
 
+  String? _normalizedPhone() {
+    try {
+      return normalizeZambianPhone(_phoneController.text);
+    } on FormatException {
+      return null;
+    }
+  }
+
   Future<void> _next() async {
     if (_saving) return;
-    if (_step == 0 && _nameController.text.trim().isEmpty) {
-      _showMessage('Please enter your name first.');
+    if (_step == 0 && _nameController.text.trim().length < 2) {
+      _showMessage('Please enter your full name.');
       return;
     }
-    if (_step == 1 &&
-        !RegExp(r'^0\d{9}$').hasMatch(_phoneController.text.trim())) {
-      _showMessage('Enter a valid 10-digit Zambian number starting with 0.');
+    if (_step == 1 && _normalizedPhone() == null) {
+      _showMessage(
+        'Enter a valid Zambian number, for example 0971234567 or '
+        '+260971234567.',
+      );
       return;
     }
     if (_step == 2 && _section == null) {
@@ -673,25 +421,25 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
       return;
     }
     if (_step == 2) {
+      final normalizedPhone = _normalizedPhone();
+      if (normalizedPhone == null) {
+        _showMessage('Enter a valid Zambian mobile number.');
+        return;
+      }
       setState(() => _saving = true);
       try {
         await widget.onComplete(
           _nameController.text.trim(),
-          _phoneController.text.trim(),
+          normalizedPhone,
           _section!,
         );
-      } catch (error) {
-        debugPrint('Initial member profile could not be saved: $error');
-        if (mounted) {
-          _showMessage(
-            error is _SecretariatReviewRequired
-                ? 'This profile change needs Secretariat verification. Your existing membership has not been changed.'
-                : error is PostgrestException &&
-                      error.message.contains('POSSIBLE_EXISTING_MEMBER')
-                ? 'A possible existing member record needs verification. Please contact the Secretariat before registering again.'
-                : 'We could not save your details. Please check your connection and try again.',
-          );
-        }
+      } on MemberExistingRecordDetected catch (existing) {
+        if (mounted) await _showExistingMemberDialog(existing);
+      } on MemberSecretariatReviewRequired {
+        if (mounted) _showMessage(memberSecretariatReviewMessage);
+      } catch (error, stackTrace) {
+        logAppError('Save member registration', error, stackTrace);
+        if (mounted) _showMessage(memberReconnectionErrorMessage(error));
       } finally {
         if (mounted) setState(() => _saving = false);
       }
@@ -706,6 +454,99 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
       ..showSnackBar(SnackBar(content: Text(message)));
   }
 
+  Future<void> _openRecovery() async {
+    if (_saving) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => MemberRecoveryPage(
+          onRecover: widget.onRecover,
+          initialName: _nameController.text.trim(),
+          initialPhone: _phoneController.text.trim(),
+          initialSection: _section,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showExistingMemberDialog(
+    MemberExistingRecordDetected existing,
+  ) async {
+    if (!mounted) return;
+    final match = [
+      if (existing.memberName != null && existing.memberName!.isNotEmpty)
+        existing.memberName!,
+      if (existing.memberSection != null && existing.memberSection!.isNotEmpty)
+        existing.memberSection!,
+    ].join(' · ');
+    final choice = await showDialog<_ExistingMemberChoice>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(
+          existing.secretariatReview
+              ? 'Secretariat review required'
+              : 'Existing member record found',
+        ),
+        content: Text(
+          existing.secretariatReview
+              ? 'These details need a check by the Secretariat before they '
+                    'can be used for a new or updated member record. No member '
+                    'record has been changed.\n\n'
+                    'You can recover your existing membership now with your '
+                    'full name, phone number and section, or choose Not now '
+                    'and continue as a guest.'
+              : 'These details match an existing church member record'
+                    '${match.isEmpty ? '' : ' ($match)'}.\n\n'
+                    'If this is your record, recover your membership now with '
+                    'your full name, phone number and section. Your existing '
+                    'profile, giving history and Treasury information will '
+                    'stay unchanged.\n\n'
+                    'If this is not your record, you can continue registering '
+                    'as a new member. No existing member record is changed by '
+                    'doing so.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () =>
+                Navigator.of(context).pop(_ExistingMemberChoice.none),
+            child: const Text('Not now'),
+          ),
+          if (!existing.secretariatReview)
+            OutlinedButton(
+              onPressed: () =>
+                  Navigator.of(context).pop(_ExistingMemberChoice.registerNew),
+              child: const Text('Register as new'),
+            ),
+          FilledButton(
+            onPressed: () =>
+                Navigator.of(context).pop(_ExistingMemberChoice.recovery),
+            child: const Text('Recover My Membership'),
+          ),
+        ],
+      ),
+    );
+
+    if (choice == _ExistingMemberChoice.registerNew) {
+      final name = _nameController.text.trim();
+      final phone = _normalizedPhone();
+      final section = _section;
+      if (phone == null) return;
+      if (section == null) return;
+      setState(() => _saving = true);
+      try {
+        await widget.onComplete(name, phone, section, confirmNewMember: true);
+      } catch (error, stackTrace) {
+        logAppError('Confirm new member registration', error, stackTrace);
+        if (mounted) _showMessage(memberReconnectionErrorMessage(error));
+      } finally {
+        if (mounted) setState(() => _saving = false);
+      }
+      return;
+    }
+
+    if (choice != _ExistingMemberChoice.recovery || !mounted) return;
+    await _openRecovery();
+  }
+
   Widget _softGlow(Color color) {
     return Container(
       width: 320,
@@ -713,6 +554,102 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
       decoration: BoxDecoration(
         shape: BoxShape.circle,
         gradient: RadialGradient(colors: [color, color.withValues(alpha: 0)]),
+      ),
+    );
+  }
+
+  Widget _onboardingWelcomePanel(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return TweenAnimationBuilder<double>(
+      tween: Tween(begin: 0, end: 1),
+      duration: AppMotion.duration(context, const Duration(milliseconds: 720)),
+      curve: Curves.easeOutBack,
+      builder: (context, progress, child) => Opacity(
+        opacity: progress.clamp(0, 1),
+        child: Transform.scale(
+          scale: .94 + .06 * progress,
+          alignment: Alignment.center,
+          child: child,
+        ),
+      ),
+      child: Container(
+        height: 142,
+        clipBehavior: Clip.antiAlias,
+        decoration: BoxDecoration(
+          gradient: const LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [AppColors.navyMid, AppColors.navyDeep],
+          ),
+          borderRadius: BorderRadius.circular(26),
+          boxShadow: [
+            BoxShadow(
+              color: AppColors.navy.withValues(alpha: .18),
+              blurRadius: 24,
+              offset: const Offset(0, 10),
+            ),
+          ],
+        ),
+        child: Stack(
+          children: [
+            Positioned(
+              right: -14,
+              bottom: -34,
+              child: Icon(
+                Icons.groups_2_rounded,
+                size: 150,
+                color: Colors.white.withValues(alpha: .06),
+              ),
+            ),
+            Positioned(
+              right: 24,
+              top: 17,
+              child: Icon(
+                Icons.waving_hand_rounded,
+                color: AppColors.goldLight.withValues(alpha: .9),
+                size: 26,
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 17, 70, 17),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Text(
+                    'TIYENI LIMODZI',
+                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                      color: AppColors.goldLight,
+                      fontWeight: FontWeight.w900,
+                      letterSpacing: 2,
+                    ),
+                  ),
+                  const SizedBox(height: 7),
+                  const Text(
+                    'There’s room for you here.',
+                    maxLines: 2,
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 22,
+                      fontWeight: FontWeight.w900,
+                      height: 1.12,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    'A church family to worship and grow with.',
+                    maxLines: 2,
+                    style: TextStyle(
+                      color: colors.onPrimary.withValues(alpha: .82),
+                      fontSize: 12,
+                      height: 1.35,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -737,10 +674,10 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
       return TextField(
         controller: _phoneController,
         keyboardType: TextInputType.phone,
-        maxLength: 10,
+        maxLength: 20,
         decoration: const InputDecoration(
           labelText: 'Mobile number',
-          hintText: '0971234567',
+          hintText: '0971234567 or +260971234567',
           prefixIcon: Icon(Icons.phone_outlined),
           counterText: '',
         ),
@@ -853,53 +790,60 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Row(
-                        children: [
-                          Container(
-                            width: 54,
-                            height: 54,
-                            padding: const EdgeInsets.all(6),
-                            decoration: BoxDecoration(
-                              color: AppColors.navy,
-                              borderRadius: BorderRadius.circular(16),
-                              border: Border.all(color: colors.outlineVariant),
-                              boxShadow: AppDecor.softShadow(context),
-                            ),
-                            child: Image.asset(
-                              'assets/logo_white.png',
-                              errorBuilder: (_, _, _) => Icon(
-                                Icons.church_rounded,
-                                color: colors.primary,
+                      if (_step == 0)
+                        _onboardingWelcomePanel(context)
+                      else
+                        Row(
+                          children: [
+                            Container(
+                              width: 54,
+                              height: 54,
+                              padding: const EdgeInsets.all(6),
+                              decoration: BoxDecoration(
+                                color: AppColors.navy,
+                                borderRadius: BorderRadius.circular(16),
+                                border: Border.all(
+                                  color: colors.outlineVariant,
+                                ),
+                                boxShadow: AppDecor.softShadow(context),
+                              ),
+                              child: Image.asset(
+                                'assets/logo_white.png',
+                                errorBuilder: (_, _, _) => Icon(
+                                  Icons.church_rounded,
+                                  color: colors.primary,
+                                ),
                               ),
                             ),
-                          ),
-                          const SizedBox(width: 14),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  'RCZ KANYAMA',
-                                  style: Theme.of(context).textTheme.labelSmall
-                                      ?.copyWith(
-                                        color: colors.primary,
-                                        letterSpacing: 2.2,
-                                      ),
-                                ),
-                                const SizedBox(height: 3),
-                                Text(
-                                  'Reformed Church in Zambia',
-                                  style: Theme.of(context).textTheme.bodySmall
-                                      ?.copyWith(
-                                        color: colors.onSurfaceVariant,
-                                      ),
-                                ),
-                              ],
+                            const SizedBox(width: 14),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    'RCZ KANYAMA',
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .labelSmall
+                                        ?.copyWith(
+                                          color: colors.primary,
+                                          letterSpacing: 2.2,
+                                        ),
+                                  ),
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    'Reformed Church in Zambia',
+                                    style: Theme.of(context).textTheme.bodySmall
+                                        ?.copyWith(
+                                          color: colors.onSurfaceVariant,
+                                        ),
+                                  ),
+                                ],
+                              ),
                             ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 38),
+                          ],
+                        ),
+                      const SizedBox(height: 24),
                       Row(
                         children: List.generate(3, (index) {
                           final active = index <= _step;
@@ -922,12 +866,15 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                       ),
                       const SizedBox(height: 30),
                       AnimatedSwitcher(
-                        duration: const Duration(milliseconds: 280),
+                        duration: AppMotion.duration(
+                          context,
+                          const Duration(milliseconds: 520),
+                        ),
                         switchInCurve: Curves.easeOutCubic,
                         switchOutCurve: Curves.easeInCubic,
                         transitionBuilder: (child, animation) {
                           final offset = Tween<Offset>(
-                            begin: const Offset(0, .04),
+                            begin: const Offset(0, .1),
                             end: Offset.zero,
                           ).animate(animation);
                           return FadeTransition(
@@ -1012,7 +959,16 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                           ),
                         ],
                       ),
-                      const SizedBox(height: 8),
+                      const SizedBox(height: 6),
+                      OutlinedButton.icon(
+                        onPressed: _saving ? null : _openRecovery,
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size.fromHeight(50),
+                        ),
+                        icon: const Icon(Icons.restore_rounded),
+                        label: const Text('Recover My Membership'),
+                      ),
+                      const SizedBox(height: 6),
                       TextButton.icon(
                         onPressed: _saving ? null : _continueAsGuest,
                         icon: const Icon(Icons.person_outline_rounded),
@@ -1030,97 +986,386 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
   }
 }
 
-class _FirstWelcomePage extends StatelessWidget {
+class _FirstWelcomePage extends StatefulWidget {
   const _FirstWelcomePage({required this.onContinue});
 
   final Future<void> Function() onContinue;
 
   @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: AppColors.navy,
-      body: SafeArea(
-        child: Center(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(28),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 520),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    width: 104,
-                    height: 104,
-                    padding: const EdgeInsets.all(14),
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(28),
-                    ),
-                    child: Image.asset('assets/logo_color.png'),
-                  ),
-                  const SizedBox(height: 32),
-                  const Text(
-                    'WELCOME TO',
-                    style: TextStyle(
-                      color: AppColors.gold,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: 3,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  const Text(
-                    'RCZ Kanyama',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 34,
-                      fontWeight: FontWeight.w800,
-                      height: 1.15,
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  const Text(
-                    "Kuunika M'mdima — Your church, close at hand.",
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      color: AppColors.gold,
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600,
-                      height: 1.5,
-                    ),
-                  ),
-                  const SizedBox(height: 18),
-                  Text(
-                    'We are glad you are here. Find worship resources, church news, hymns and messages wherever you go.',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      color: Colors.white.withValues(alpha: .82),
-                      fontSize: 15,
-                      height: 1.6,
-                    ),
-                  ),
-                  const SizedBox(height: 32),
-                  SizedBox(
-                    width: double.infinity,
-                    child: FilledButton(
-                      onPressed: onContinue,
-                      style: FilledButton.styleFrom(
-                        backgroundColor: AppColors.gold,
-                        foregroundColor: AppColors.navy,
-                        padding: const EdgeInsets.symmetric(vertical: 16),
-                      ),
-                      child: const Text('Continue to the app'),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
+  State<_FirstWelcomePage> createState() => _FirstWelcomePageState();
+}
+
+class _FirstWelcomePageState extends State<_FirstWelcomePage>
+    with TickerProviderStateMixin {
+  late final AnimationController _entranceController = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1550),
+  );
+  late final AnimationController _ambientController = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 4600),
+  );
+  bool? _motionDisabled;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final motionDisabled = MediaQuery.of(context).disableAnimations;
+    if (_motionDisabled == motionDisabled) return;
+    _motionDisabled = motionDisabled;
+    if (motionDisabled) {
+      _entranceController
+        ..stop()
+        ..value = 1;
+      _ambientController
+        ..stop()
+        ..value = .5;
+    } else {
+      if (_entranceController.status == AnimationStatus.dismissed) {
+        _entranceController.forward();
+      }
+      _ambientController.repeat(reverse: true);
+    }
+  }
+
+  @override
+  void dispose() {
+    _entranceController.dispose();
+    _ambientController.dispose();
+    super.dispose();
+  }
+
+  Animation<double> _reveal(double start, double end) => CurvedAnimation(
+    parent: _entranceController,
+    curve: Interval(start, end, curve: Curves.easeOutCubic),
+  );
+
+  Widget _enter(Widget child, double start, double end) {
+    final animation = _reveal(start, end);
+    return FadeTransition(
+      opacity: animation,
+      child: SlideTransition(
+        position: Tween<Offset>(
+          begin: const Offset(0, .12),
+          end: Offset.zero,
+        ).animate(animation),
+        child: child,
       ),
     );
   }
+
+  Widget _welcomePillar(IconData icon, String label) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: .08),
+        borderRadius: BorderRadius.circular(99),
+        border: Border.all(color: Colors.white.withValues(alpha: .14)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 15, color: AppColors.goldLight),
+          const SizedBox(width: 6),
+          Text(
+            label,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 12,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          const DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [AppColors.navyDeep, AppColors.navy, AppColors.navyMid],
+                stops: [0, .56, 1],
+              ),
+            ),
+          ),
+          Positioned(
+            top: -190,
+            right: -120,
+            child: AnimatedBuilder(
+              animation: _ambientController,
+              builder: (context, child) => Transform.translate(
+                offset: Offset(
+                  -34 * _ambientController.value,
+                  20 * _ambientController.value,
+                ),
+                child: child,
+              ),
+              child: _welcomeGlow(
+                AppColors.gold.withValues(alpha: .24),
+                size: 420,
+              ),
+            ),
+          ),
+          Positioned(
+            bottom: -240,
+            left: -150,
+            child: AnimatedBuilder(
+              animation: _ambientController,
+              builder: (context, child) => Transform.translate(
+                offset: Offset(
+                  28 * _ambientController.value,
+                  -24 * _ambientController.value,
+                ),
+                child: child,
+              ),
+              child: _welcomeGlow(
+                const Color(0xFF6285F5).withValues(alpha: .22),
+                size: 500,
+              ),
+            ),
+          ),
+          SafeArea(
+            child: Center(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(24, 42, 24, 28),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 520),
+                  child: TweenAnimationBuilder<double>(
+                    tween: Tween(begin: 0, end: 1),
+                    duration: AppMotion.duration(context, AppMotion.entrance),
+                    curve: Curves.easeOutCubic,
+                    builder: (context, progress, child) => Opacity(
+                      opacity: progress,
+                      child: Transform.translate(
+                        offset: Offset(0, 10 * (1 - progress)),
+                        child: child,
+                      ),
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        AnimatedBuilder(
+                          animation: _ambientController,
+                          builder: (context, child) => Transform.translate(
+                            offset: Offset(
+                              0,
+                              -5 + 10 * _ambientController.value,
+                            ),
+                            child: child,
+                          ),
+                          child: FadeTransition(
+                            opacity: _reveal(0, .45),
+                            child: ScaleTransition(
+                              scale: CurvedAnimation(
+                                parent: _entranceController,
+                                curve: const Interval(
+                                  0,
+                                  .58,
+                                  curve: Curves.easeOutBack,
+                                ),
+                              ),
+                              child: Container(
+                                width: 122,
+                                height: 122,
+                                padding: const EdgeInsets.all(12),
+                                decoration: BoxDecoration(
+                                  color: Colors.white,
+                                  borderRadius: BorderRadius.circular(36),
+                                  border: Border.all(
+                                    color: AppColors.goldLight,
+                                    width: 2,
+                                  ),
+                                  boxShadow: [
+                                    BoxShadow(
+                                      color: AppColors.gold.withValues(
+                                        alpha: .24,
+                                      ),
+                                      blurRadius: 38,
+                                      spreadRadius: 3,
+                                    ),
+                                  ],
+                                ),
+                                child: ClipRRect(
+                                  borderRadius: BorderRadius.circular(25),
+                                  child: Image.asset(
+                                    'assets/logo_color.png',
+                                    errorBuilder: (_, _, _) => const Icon(
+                                      Icons.church_rounded,
+                                      color: AppColors.navy,
+                                      size: 58,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 32),
+                        _enter(
+                          const Text(
+                            'TIYENI LIMODZI  ·  YOU BELONG HERE',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: AppColors.goldLight,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w900,
+                              letterSpacing: 2.2,
+                            ),
+                          ),
+                          .1,
+                          .48,
+                        ),
+                        const SizedBox(height: 14),
+                        _enter(
+                          const Text(
+                            'Welcome to your\nchurch family.',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 36,
+                              fontWeight: FontWeight.w900,
+                              height: 1.08,
+                              letterSpacing: -.8,
+                            ),
+                          ),
+                          .18,
+                          .61,
+                        ),
+                        const SizedBox(height: 14),
+                        _enter(
+                          Column(
+                            children: [
+                              Text(
+                                'RCZ Kanyama · Reformed Church in Zambia',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  color: Colors.white.withValues(alpha: .76),
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              const SizedBox(height: 7),
+                              const Text(
+                                "Kuunika M'mdima",
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  color: AppColors.goldLight,
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w700,
+                                  letterSpacing: .5,
+                                ),
+                              ),
+                              const SizedBox(height: 16),
+                              Text(
+                                'Worship together, grow in the Word, and stay close to the people who feel like home.',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  color: Colors.white.withValues(alpha: .84),
+                                  fontSize: 15,
+                                  height: 1.65,
+                                ),
+                              ),
+                            ],
+                          ),
+                          .3,
+                          .75,
+                        ),
+                        const SizedBox(height: 24),
+                        _enter(
+                          Wrap(
+                            alignment: WrapAlignment.center,
+                            spacing: 9,
+                            runSpacing: 9,
+                            children: [
+                              _welcomePillar(Icons.church_outlined, 'Worship'),
+                              _welcomePillar(
+                                Icons.menu_book_rounded,
+                                'Scripture',
+                              ),
+                              _welcomePillar(
+                                Icons.groups_2_rounded,
+                                'Community',
+                              ),
+                            ],
+                          ),
+                          .43,
+                          .86,
+                        ),
+                        const SizedBox(height: 32),
+                        _enter(
+                          Column(
+                            children: [
+                              SizedBox(
+                                width: double.infinity,
+                                child: FilledButton.icon(
+                                  onPressed: widget.onContinue,
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor: AppColors.goldLight,
+                                    foregroundColor: AppColors.navyDeep,
+                                    padding: const EdgeInsets.symmetric(
+                                      vertical: 18,
+                                    ),
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(18),
+                                    ),
+                                    elevation: 5,
+                                    shadowColor: AppColors.gold.withValues(
+                                      alpha: .3,
+                                    ),
+                                  ),
+                                  icon: const Icon(Icons.arrow_forward_rounded),
+                                  label: const Text(
+                                    "Let's get started",
+                                    style: TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w900,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 14),
+                              Text(
+                                'Take a look around — you’re right at home.',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  color: Colors.white.withValues(alpha: .62),
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
+                          .62,
+                          1,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _welcomeGlow(Color color, {required double size}) => Container(
+    width: size,
+    height: size,
+    decoration: BoxDecoration(
+      shape: BoxShape.circle,
+      gradient: RadialGradient(colors: [color, color.withValues(alpha: 0)]),
+    ),
+  );
 }
 
 class MainShell extends StatefulWidget {
@@ -1131,7 +1376,7 @@ class MainShell extends StatefulWidget {
     required this.isGuest,
     required this.onSaveProfile,
     required this.onBecomeMember,
-    required this.onCheckMemberStatus,
+    required this.onRecover,
     required this.preferences,
     required this.isDark,
     required this.onToggleTheme,
@@ -1146,7 +1391,8 @@ class MainShell extends StatefulWidget {
   final Future<void> Function(String name, String phone, String section)
   onSaveProfile;
   final VoidCallback onBecomeMember;
-  final Future<String> Function() onCheckMemberStatus;
+  final Future<void> Function(String name, String phone, String section)
+  onRecover;
   final SharedPreferences preferences;
   final bool isDark;
   final VoidCallback onToggleTheme;
@@ -1156,13 +1402,101 @@ class MainShell extends StatefulWidget {
   State<MainShell> createState() => _MainShellState();
 }
 
-class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
+class _MainShellState extends State<MainShell>
+    with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   int _index = 0;
   int _noticeCount = 0;
+  bool _bottomNavVisible = true;
+  final Set<int> _visitedPages = {0};
+  late final AnimationController _pageTransitionController =
+      AnimationController(vsync: this, duration: AppMotion.content, value: 1);
+  late final Animation<double> _pageOpacity = CurvedAnimation(
+    parent: _pageTransitionController,
+    curve: Curves.easeOutCubic,
+  );
+  late final Animation<Offset> _pageSlide = Tween<Offset>(
+    begin: const Offset(0, .025),
+    end: Offset.zero,
+  ).animate(_pageOpacity);
   RealtimeChannel? _noticesChannel;
   late final NoticeReadService _noticeReads = NoticeReadService(
     widget.preferences,
   );
+
+  int get _selectedDestinationIndex {
+    final destinationIndex = _mainDestinations.indexWhere(
+      (destination) => destination.$4 == _index,
+    );
+    return destinationIndex < 0
+        ? _mainDestinations.length - 1
+        : destinationIndex;
+  }
+
+  void _selectPage(int index) {
+    if (_index == index && _visitedPages.contains(index)) return;
+    final reduceMotion = MediaQuery.of(context).disableAnimations;
+    _pageTransitionController.duration = reduceMotion
+        ? Duration.zero
+        : AppMotion.content;
+    if (reduceMotion) {
+      _pageTransitionController.value = 1;
+    } else {
+      _pageTransitionController.value = 0;
+    }
+    setState(() {
+      _index = index;
+      _visitedPages.add(index);
+      _bottomNavVisible = true;
+    });
+    if (!reduceMotion) _pageTransitionController.forward();
+  }
+
+  void _selectDestination(int index) {
+    _selectPage(_mainDestinations[index].$4);
+  }
+
+  Widget _buildPage(int index) {
+    return switch (index) {
+      0 => HomePage(
+        name: widget.name,
+        section: widget.section,
+        onOpenPage: _selectPage,
+        noticeCount: _noticeCount,
+      ),
+      1 => SermonsPage(preferences: widget.preferences),
+      2 => HymnsPage(preferences: widget.preferences),
+      3 => NotesPage(preferences: widget.preferences),
+      4 => NoticesPage(
+        readService: _noticeReads,
+        onUnreadChanged: (count) {
+          if (mounted && count != _noticeCount) {
+            setState(() => _noticeCount = count);
+          }
+        },
+      ),
+      5 => MorePage(
+        name: widget.name,
+        section: widget.section,
+        phone: widget.phone,
+        isGuest: widget.isGuest,
+        onOpenPage: _selectPage,
+        onSaveProfile: widget.onSaveProfile,
+        onBecomeMember: widget.onBecomeMember,
+        onRecover: widget.onRecover,
+        isDark: widget.isDark,
+        preferences: widget.preferences,
+        onToggleTheme: widget.onToggleTheme,
+        onTextScaleChanged: widget.onTextScaleChanged,
+      ),
+      6 => BibleHomePage(
+        onChromeVisibilityChanged: (visible) {
+          if (!mounted || _bottomNavVisible == visible) return;
+          setState(() => _bottomNavVisible = visible);
+        },
+      ),
+      _ => const SizedBox.shrink(),
+    };
+  }
 
   @override
   void initState() {
@@ -1188,6 +1522,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _pageTransitionController.dispose();
     final channel = _noticesChannel;
     if (channel != null) {
       Supabase.instance.client.removeChannel(channel);
@@ -1219,48 +1554,71 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    final pages = [
-      HomePage(
-        name: widget.name,
-        section: widget.section,
-        onOpenPage: (index) => setState(() => _index = index),
-        noticeCount: _noticeCount,
-      ),
-      SermonsPage(preferences: widget.preferences),
-      HymnsPage(preferences: widget.preferences),
-      NotesPage(preferences: widget.preferences),
-      NoticesPage(
-        readService: _noticeReads,
-        onUnreadChanged: (count) {
-          if (mounted && count != _noticeCount) {
-            setState(() => _noticeCount = count);
-          }
-        },
-      ),
-      MorePage(
-        name: widget.name,
-        section: widget.section,
-        phone: widget.phone,
-        isGuest: widget.isGuest,
-        onSaveProfile: widget.onSaveProfile,
-        onBecomeMember: widget.onBecomeMember,
-        onCheckMemberStatus: widget.onCheckMemberStatus,
-        isDark: widget.isDark,
-        preferences: widget.preferences,
-        onToggleTheme: widget.onToggleTheme,
-        onTextScaleChanged: widget.onTextScaleChanged,
-      ),
-    ];
-    return Scaffold(
-      body: IndexedStack(index: _index, children: pages),
-      bottomNavigationBar: _AppNavigationBar(
-        index: _index,
-        noticeCount: _noticeCount,
-        onSelected: (value) => setState(() => _index = value),
-      ),
+    final pages = List<Widget>.generate(
+      7,
+      (index) => _visitedPages.contains(index)
+          ? _buildPage(index)
+          : const SizedBox.shrink(),
+    );
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final useNavigationRail = constraints.maxWidth >= 760;
+        return Scaffold(
+          body: Row(
+            children: [
+              if (useNavigationRail)
+                _AppNavigationRail(
+                  index: _selectedDestinationIndex,
+                  noticeCount: _noticeCount,
+                  onSelected: _selectDestination,
+                ),
+              Expanded(
+                child: FadeTransition(
+                  opacity: _pageOpacity,
+                  child: SlideTransition(
+                    position: _pageSlide,
+                    child: IndexedStack(index: _index, children: pages),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          bottomNavigationBar: useNavigationRail
+              ? null
+              : AnimatedSize(
+                  duration: AppMotion.duration(
+                    context,
+                    const Duration(milliseconds: 240),
+                  ),
+                  curve: Curves.easeOutCubic,
+                  alignment: Alignment.bottomCenter,
+                  clipBehavior: Clip.hardEdge,
+                  child: _bottomNavVisible
+                      ? _AppNavigationBar(
+                          index: _selectedDestinationIndex,
+                          noticeCount: _noticeCount,
+                          onSelected: _selectDestination,
+                        )
+                      : const SizedBox(width: double.infinity, height: 0),
+                ),
+        );
+      },
     );
   }
 }
+
+const _mainDestinations = <(IconData, IconData, String, int)>[
+  (Icons.home_outlined, Icons.home_rounded, 'Home', 0),
+  (Icons.auto_stories_outlined, Icons.auto_stories_rounded, 'Bible', 6),
+  (
+    Icons.play_circle_outline_rounded,
+    Icons.play_circle_fill_rounded,
+    'Sermons',
+    1,
+  ),
+  (Icons.music_note_outlined, Icons.music_note_rounded, 'Nyimbo', 2),
+  (Icons.grid_view_outlined, Icons.grid_view_rounded, 'More', 5),
+];
 
 class _AppNavigationBar extends StatelessWidget {
   const _AppNavigationBar({
@@ -1276,18 +1634,6 @@ class _AppNavigationBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    const destinations = [
-      (Icons.home_outlined, Icons.home_rounded, 'Home'),
-      (
-        Icons.play_circle_outline_rounded,
-        Icons.play_circle_fill_rounded,
-        'Sermons',
-      ),
-      (Icons.menu_book_outlined, Icons.menu_book_rounded, 'Nyimbo'),
-      (Icons.edit_note_outlined, Icons.edit_note_rounded, 'Notes'),
-      (Icons.campaign_outlined, Icons.campaign_rounded, 'Notices'),
-      (Icons.grid_view_outlined, Icons.grid_view_rounded, 'More'),
-    ];
     return Container(
       decoration: BoxDecoration(
         color: colors.surface,
@@ -1307,15 +1653,15 @@ class _AppNavigationBar extends StatelessWidget {
         child: SizedBox(
           height: 68,
           child: Row(
-            children: List.generate(destinations.length, (i) {
-              final destination = destinations[i];
+            children: List.generate(_mainDestinations.length, (i) {
+              final destination = _mainDestinations[i];
               final selected = i == index;
               return Expanded(
                 child: _NavDestination(
                   icon: selected ? destination.$2 : destination.$1,
                   label: destination.$3,
                   selected: selected,
-                  badge: i == 4 ? noticeCount : 0,
+                  badge: i == 0 ? noticeCount : 0,
                   onTap: () => onSelected(i),
                 ),
               );
@@ -1323,6 +1669,59 @@ class _AppNavigationBar extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _AppNavigationRail extends StatelessWidget {
+  const _AppNavigationRail({
+    required this.index,
+    required this.noticeCount,
+    required this.onSelected,
+  });
+
+  final int index;
+  final int noticeCount;
+  final ValueChanged<int> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final extended = MediaQuery.sizeOf(context).width >= 1180;
+    return SafeArea(
+      child: NavigationRail(
+        backgroundColor: colors.surface,
+        extended: extended,
+        minWidth: 88,
+        minExtendedWidth: 220,
+        labelType: extended
+            ? NavigationRailLabelType.none
+            : NavigationRailLabelType.all,
+        groupAlignment: -1,
+        selectedIndex: index,
+        onDestinationSelected: onSelected,
+        leading: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 20),
+          child: Icon(Icons.church_rounded, color: colors.primary, size: 28),
+        ),
+        destinations: [
+          for (var i = 0; i < _mainDestinations.length; i++)
+            NavigationRailDestination(
+              icon: _buildIcon(i, selected: false),
+              selectedIcon: _buildIcon(i, selected: true),
+              label: Text(_mainDestinations[i].$3),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildIcon(int destinationIndex, {required bool selected}) {
+    final destination = _mainDestinations[destinationIndex];
+    return Badge(
+      isLabelVisible: destinationIndex == 0 && noticeCount > 0,
+      label: Text(noticeCount > 9 ? '9+' : '$noticeCount'),
+      child: Icon(selected ? destination.$2 : destination.$1),
     );
   }
 }
@@ -1359,7 +1758,7 @@ class _NavDestination extends StatelessWidget {
               clipBehavior: Clip.none,
               children: [
                 AnimatedContainer(
-                  duration: const Duration(milliseconds: 200),
+                  duration: AppMotion.duration(context, AppMotion.tap),
                   curve: Curves.easeOutCubic,
                   padding: const EdgeInsets.symmetric(
                     horizontal: 13,
@@ -1500,15 +1899,36 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
-class _HomePageState extends State<HomePage> {
+class _HomePageState extends State<HomePage>
+    with SingleTickerProviderStateMixin {
   int _verseIndex =
       DateTime.now().microsecondsSinceEpoch % HomePage._verses.length;
   Timer? _verseTimer;
+  late final AnimationController _entranceController = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1450),
+  );
 
   @override
   void initState() {
     super.initState();
-    _verseTimer = Timer.periodic(const Duration(seconds: 8), (_) {
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (MediaQuery.of(context).disableAnimations) {
+      _entranceController
+        ..stop()
+        ..value = 1;
+      _verseTimer?.cancel();
+      _verseTimer = null;
+      return;
+    }
+    if (_entranceController.status == AnimationStatus.dismissed) {
+      _entranceController.forward();
+    }
+    _verseTimer ??= Timer.periodic(const Duration(seconds: 8), (_) {
       if (mounted) {
         setState(
           () => _verseIndex = (_verseIndex + 1) % HomePage._verses.length,
@@ -1520,7 +1940,25 @@ class _HomePageState extends State<HomePage> {
   @override
   void dispose() {
     _verseTimer?.cancel();
+    _entranceController.dispose();
     super.dispose();
+  }
+
+  Widget _staggeredEntry(Widget child, double start, double end) {
+    final animation = CurvedAnimation(
+      parent: _entranceController,
+      curve: Interval(start, end, curve: Curves.easeOutCubic),
+    );
+    return FadeTransition(
+      opacity: animation,
+      child: SlideTransition(
+        position: Tween<Offset>(
+          begin: const Offset(0, .1),
+          end: Offset.zero,
+        ).animate(animation),
+        child: child,
+      ),
+    );
   }
 
   @override
@@ -1542,80 +1980,114 @@ class _HomePageState extends State<HomePage> {
             physics: const BouncingScrollPhysics(),
             padding: const EdgeInsets.fromLTRB(20, 12, 20, 28),
             children: [
-              _HomeHeader(
-                initials: _initials(widget.name),
-                onOpenNotices: () => widget.onOpenPage(4),
-                onOpenProfile: () => widget.onOpenPage(5),
-                noticeCount: widget.noticeCount,
+              _staggeredEntry(
+                _HomeHeader(
+                  initials: _initials(widget.name),
+                  onOpenNotices: () => widget.onOpenPage(4),
+                  onOpenProfile: () => widget.onOpenPage(5),
+                  noticeCount: widget.noticeCount,
+                ),
+                0,
+                .34,
               ),
               const SizedBox(height: 26),
-              Text(
-                '$greeting,',
-                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                  color: colors.onSurfaceVariant,
-                  letterSpacing: .2,
+              _staggeredEntry(
+                Text(
+                  '$greeting,',
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    color: colors.onSurfaceVariant,
+                    letterSpacing: .2,
+                  ),
                 ),
+                .06,
+                .4,
               ),
               const SizedBox(height: 2),
-              Text(
-                widget.name,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.headlineLarge,
+              _staggeredEntry(
+                Text(
+                  widget.name,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.headlineLarge,
+                ),
+                .1,
+                .46,
               ),
               const SizedBox(height: 12),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  if (widget.section.isNotEmpty)
-                    _MetaPill(
-                      icon: Icons.groups_2_outlined,
-                      label: 'Section ${widget.section}',
+              _staggeredEntry(
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    if (widget.section.isNotEmpty)
+                      _MetaPill(
+                        icon: Icons.groups_2_outlined,
+                        label: 'Section ${widget.section}',
+                      ),
+                    const _MetaPill(
+                      icon: Icons.location_on_outlined,
+                      label: 'Kanyama',
                     ),
-                  const _MetaPill(
-                    icon: Icons.location_on_outlined,
-                    label: 'Kanyama',
-                  ),
-                ],
+                  ],
+                ),
+                .14,
+                .5,
               ),
               const SizedBox(height: 24),
-              _VerseShowcase(
-                verse: verse,
-                index: _verseIndex,
-                total: HomePage._verses.length,
-                onNext: () => setState(
-                  () =>
-                      _verseIndex = (_verseIndex + 1) % HomePage._verses.length,
-                ),
+              _staggeredEntry(
+                _BiblePromoCard(onTap: () => widget.onOpenPage(6)),
+                .2,
+                .59,
               ),
-              const SizedBox(height: 28),
-              const _SectionHeading(
-                eyebrow: 'THIS WEEK',
-                title: 'Gather with us',
-                subtitle: 'Two Sunday services, every week',
-              ),
-              const SizedBox(height: 12),
-              _ServiceTimesCard(
-                onOpenEvents: () => Navigator.of(context).push(
-                  MaterialPageRoute<void>(builder: (_) => const EventsPage()),
-                ),
-              ),
-              const SizedBox(height: 28),
-              const _SectionHeading(
-                eyebrow: 'TIYENI LIMODZI',
-                title: 'Quick access',
-                subtitle: 'Together in worship and fellowship',
-              ),
-              const SizedBox(height: 12),
-              _QuickActionGrid(onOpenPage: widget.onOpenPage),
-              const SizedBox(height: 14),
-              _BiblePromoCard(
-                onTap: () => Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    builder: (_) => const BibleHomePage(),
+              const SizedBox(height: 24),
+              _staggeredEntry(
+                _VerseShowcase(
+                  verse: verse,
+                  index: _verseIndex,
+                  total: HomePage._verses.length,
+                  onNext: () => setState(
+                    () => _verseIndex =
+                        (_verseIndex + 1) % HomePage._verses.length,
                   ),
                 ),
+                .28,
+                .68,
+              ),
+              const SizedBox(height: 28),
+              _staggeredEntry(
+                const _SectionHeading(
+                  eyebrow: 'THIS WEEK',
+                  title: 'Gather with us',
+                  subtitle: 'Two Sunday services, every week',
+                ),
+                .38,
+                .76,
+              ),
+              const SizedBox(height: 12),
+              _staggeredEntry(
+                _ServiceTimesCard(
+                  onOpenEvents: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(builder: (_) => const EventsPage()),
+                  ),
+                ),
+                .43,
+                .82,
+              ),
+              const SizedBox(height: 28),
+              _staggeredEntry(
+                const _SectionHeading(
+                  eyebrow: 'TIYENI LIMODZI',
+                  title: 'Quick access',
+                  subtitle: 'Together in worship and fellowship',
+                ),
+                .52,
+                .9,
+              ),
+              const SizedBox(height: 12),
+              _staggeredEntry(
+                _QuickActionGrid(onOpenPage: widget.onOpenPage),
+                .58,
+                1,
               ),
               const SizedBox(height: 28),
               const _SectionHeading(
@@ -2164,60 +2636,8 @@ class _SermonsPageState extends State<SermonsPage> {
           icon: const Icon(Icons.refresh_rounded),
         ),
       ],
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final playerCard = Card(
-            clipBehavior: Clip.antiAlias,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                _buildPlayerArea(player),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Container(
-                            width: 6,
-                            height: 6,
-                            decoration: BoxDecoration(
-                              color: colors.secondary,
-                              shape: BoxShape.circle,
-                            ),
-                          ),
-                          const SizedBox(width: 7),
-                          Text(
-                            _videos.isEmpty ? 'SERMON LIBRARY' : 'NOW PLAYING',
-                            style: Theme.of(context).textTheme.labelSmall
-                                ?.copyWith(
-                                  color: colors.secondary,
-                                  letterSpacing: 1.6,
-                                ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        nowPlayingTitle,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.titleMedium,
-                      ),
-                      if (_loading) ...[
-                        const SizedBox(height: 12),
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(99),
-                          child: const LinearProgressIndicator(minHeight: 3),
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          );
+      child: Builder(
+        builder: (context) {
           final sermonList = RefreshIndicator(
             onRefresh: () => _refreshSermons(showMessage: false),
             child: ListView(
@@ -2300,30 +2720,56 @@ class _SermonsPageState extends State<SermonsPage> {
               ],
             ),
           );
-          if (constraints.maxWidth >= 760) {
-            return Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  flex: 6,
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 0, 8, 0),
-                    child: playerCard,
-                  ),
-                ),
-                Expanded(flex: 5, child: sermonList),
-              ],
-            );
-          }
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 20),
-                child: playerCard,
+          return SermonsLayout(
+            player: _buildPlayerArea(player),
+            detailsBuilder: (context, spec) => Padding(
+              padding: EdgeInsets.fromLTRB(
+                16,
+                spec.compact ? 10 : 14,
+                16,
+                spec.compact ? 12 : 16,
               ),
-              Expanded(child: sermonList),
-            ],
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        width: 6,
+                        height: 6,
+                        decoration: BoxDecoration(
+                          color: colors.secondary,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      const SizedBox(width: 7),
+                      Text(
+                        _videos.isEmpty ? 'SERMON LIBRARY' : 'NOW PLAYING',
+                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                          color: colors.secondary,
+                          letterSpacing: 1.6,
+                        ),
+                      ),
+                    ],
+                  ),
+                  SizedBox(height: spec.compact ? 5 : 8),
+                  Text(
+                    nowPlayingTitle,
+                    maxLines: spec.compact ? 1 : 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  if (_loading) ...[
+                    SizedBox(height: spec.compact ? 8 : 12),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(99),
+                      child: const LinearProgressIndicator(minHeight: 3),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            list: sermonList,
           );
         },
       ),
@@ -3173,7 +3619,11 @@ class _HymnReaderPageState extends State<HymnReaderPage> {
         TextSpan(
           text: '$line\n',
           style: isChorus
-              ? const TextStyle(fontWeight: FontWeight.w800, letterSpacing: .4)
+              ? TextStyle(
+                  color: Theme.of(context).colorScheme.primary,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: .25,
+                )
               : null,
         ),
       );
@@ -3210,9 +3660,15 @@ class _HymnReaderPageState extends State<HymnReaderPage> {
               setState(() => _isFavourite = !_isFavourite);
               widget.onFavouriteChanged(_isFavourite);
             },
-            icon: Icon(
-              _isFavourite ? Icons.favorite : Icons.favorite_border,
-              color: _isFavourite ? Colors.redAccent : null,
+            icon: AnimatedSwitcher(
+              duration: AppMotion.duration(context, AppMotion.content),
+              transitionBuilder: (child, animation) =>
+                  ScaleTransition(scale: animation, child: child),
+              child: Icon(
+                key: ValueKey(_isFavourite),
+                _isFavourite ? Icons.favorite : Icons.favorite_border,
+                color: _isFavourite ? Colors.redAccent : null,
+              ),
             ),
           ),
           const SizedBox(width: 6),
@@ -4432,17 +4888,9 @@ class _SecretariatAccessPageState extends State<SecretariatAccessPage> {
           await _checkAccess(user.id);
         }
       }
-    } on AuthException catch (error) {
-      _message(error.message);
-    } on PostgrestException catch (error) {
-      _message(
-        'Account authenticated, but Secretariat access could not be checked: ${error.message}',
-      );
-    } catch (error) {
-      _message(
-        'Could not complete the request. Check your connection and try again.',
-      );
-      debugPrint('Secretariat access error: $error');
+    } catch (error, stackTrace) {
+      logAppError('Check Secretariat access', error, stackTrace);
+      _message(friendlyErrorMessage(error));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -4673,858 +5121,6 @@ class _SecretariatAccessPageState extends State<SecretariatAccessPage> {
   }
 }
 
-class SecretariatDashboardPage extends StatefulWidget {
-  const SecretariatDashboardPage({
-    required this.role,
-    required this.displayName,
-    super.key,
-  });
-
-  final String role;
-  final String displayName;
-
-  @override
-  State<SecretariatDashboardPage> createState() =>
-      _SecretariatDashboardPageState();
-}
-
-class _SecretariatDashboardPageState extends State<SecretariatDashboardPage> {
-  bool _loading = true;
-  List<Map<String, dynamic>> _items = [];
-  List<Map<String, dynamic>> _members = [];
-  List<Map<String, dynamic>> _recoveryRequests = [];
-  String _memberSection = 'All sections';
-  RealtimeChannel? _membersChannel;
-
-  @override
-  void initState() {
-    super.initState();
-    _load();
-    _membersChannel = Supabase.instance.client
-        .channel('secretariat-members-${widget.displayName}')
-        .onPostgresChanges(
-          event: PostgresChangeEvent.all,
-          schema: 'public',
-          table: 'members',
-          callback: (_) {
-            _loadMembers();
-            _loadRecoveryRequests();
-          },
-        )
-        .subscribe();
-  }
-
-  Future<void> _load() async {
-    setState(() => _loading = true);
-    try {
-      await _cleanupExpiredPhotos();
-      final rows = await Supabase.instance.client
-          .from('church_notices')
-          .select(
-            'id,title,body,category,event_date,is_published,created_at,photo_url,photo_path,photo_expires_at',
-          )
-          .order('created_at', ascending: false);
-      if (mounted) {
-        setState(() => _items = List<Map<String, dynamic>>.from(rows));
-      }
-    } catch (error) {
-      _message(
-        'Could not load Secretariat notices. Check database permissions.',
-      );
-      debugPrint('Secretariat dashboard load: $error');
-    } finally {
-      if (mounted) setState(() => _loading = false);
-    }
-    await _loadMembers();
-    await _loadRecoveryRequests();
-  }
-
-  Future<void> _loadMembers() async {
-    try {
-      final members = await Supabase.instance.client
-          .from('members')
-          .select('name,phone,section,registered_at,app_version')
-          .order('section')
-          .order('name');
-      if (mounted) {
-        setState(() => _members = List<Map<String, dynamic>>.from(members));
-      }
-    } on PostgrestException catch (error) {
-      debugPrint(
-        'Secretariat members could not load: ${error.code} ${error.message}',
-      );
-    } catch (error) {
-      debugPrint('Secretariat members could not load: $error');
-    }
-  }
-
-  Future<void> _loadRecoveryRequests() async {
-    try {
-      final response = await Supabase.instance.client.rpc(
-        'list_member_recovery_requests',
-      );
-      if (response is! List) {
-        throw StateError('The recovery request response was invalid.');
-      }
-      final requests = response.map((row) {
-        if (row is! Map) {
-          throw StateError('A recovery request was invalid.');
-        }
-        return Map<String, dynamic>.from(row);
-      }).toList();
-      if (mounted) setState(() => _recoveryRequests = requests);
-    } on PostgrestException catch (error) {
-      debugPrint('Member recovery requests could not load: $error');
-      if (mounted) {
-        _message('Could not load member recovery requests.');
-      }
-    } on StateError catch (error) {
-      debugPrint('Member recovery requests were invalid: $error');
-    }
-  }
-
-  List<Map<String, dynamic>> _recoveryCandidates(Map<String, dynamic> request) {
-    final candidates = request['candidates'];
-    if (candidates is! List) return [];
-    return candidates.whereType<Map>().map(Map<String, dynamic>.from).toList();
-  }
-
-  String _recoveryReasonLabel(String reason) {
-    switch (reason) {
-      case 'phone_verification':
-        return 'Phone verification was unavailable or incomplete';
-      case 'member_profile_change':
-        return 'A change to an existing profile needs review';
-      default:
-        return 'A possible existing member needs verification';
-    }
-  }
-
-  Future<String?> _chooseRecoveryCandidate(
-    List<Map<String, dynamic>> candidates,
-  ) async {
-    return showDialog<String>(
-      context: context,
-      builder: (dialogContext) => SimpleDialog(
-        title: const Text('Choose the existing member record'),
-        children: [
-          for (final candidate in candidates)
-            SimpleDialogOption(
-              onPressed: () => Navigator.pop(
-                dialogContext,
-                candidate['device_id']?.toString(),
-              ),
-              child: ListTile(
-                contentPadding: EdgeInsets.zero,
-                title: Text(candidate['name']?.toString() ?? 'Unknown name'),
-                subtitle: Text(
-                  '${candidate['phone'] ?? 'No phone'} • '
-                  '${candidate['section'] ?? 'No section'} • '
-                  'Registered ${candidate['registered_at']?.toString().split('T').first ?? 'date unknown'}',
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  Future<bool> _confirmRecoveryAction(String action, String name) async {
-    final title = switch (action) {
-      'reconnect' => 'Reconnect existing membership?',
-      'register_new' => 'Register as a new member?',
-      _ => 'Reject recovery request?',
-    };
-    final message = switch (action) {
-      'reconnect' =>
-        'This reconnects $name to the selected record and updates only the phone number if needed. The member ID, section and registration history remain unchanged.',
-      'register_new' =>
-        'This creates a new member record for $name. Confirm that this is a different person from any matching existing records.',
-      _ => 'This request will be rejected. No member record will be changed.',
-    };
-    return await showDialog<bool>(
-          context: context,
-          builder: (dialogContext) => AlertDialog(
-            title: Text(title),
-            content: Text(message),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(dialogContext, false),
-                child: const Text('Cancel'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.pop(dialogContext, true),
-                child: Text(
-                  action == 'register_new'
-                      ? 'Approve new member'
-                      : action == 'reconnect'
-                      ? 'Reconnect'
-                      : 'Reject',
-                ),
-              ),
-            ],
-          ),
-        ) ??
-        false;
-  }
-
-  Future<void> _reviewRecoveryRequest(
-    Map<String, dynamic> request,
-    String action,
-  ) async {
-    final name = request['submitted_name']?.toString() ?? 'this person';
-    String? candidateDeviceId;
-    if (action == 'reconnect') {
-      final candidates = _recoveryCandidates(request);
-      if (candidates.isEmpty) return;
-      candidateDeviceId = await _chooseRecoveryCandidate(candidates);
-      if (candidateDeviceId == null || !mounted) return;
-    }
-
-    if (!await _confirmRecoveryAction(action, name) || !mounted) return;
-
-    try {
-      await Supabase.instance.client.rpc(
-        'review_member_recovery_request',
-        params: {
-          'p_request_id': request['request_id'],
-          'p_action': action,
-          'p_candidate_device_id': candidateDeviceId,
-        },
-      );
-      _message(
-        action == 'reject'
-            ? 'Recovery request rejected.'
-            : 'Recovery request approved.',
-      );
-      await _loadMembers();
-      await _loadRecoveryRequests();
-    } on PostgrestException catch (error) {
-      debugPrint('Member recovery review failed: $error');
-      _message(
-        'The recovery request could not be reviewed. Refresh and retry.',
-      );
-    }
-  }
-
-  @override
-  void dispose() {
-    final channel = _membersChannel;
-    if (channel != null) {
-      Supabase.instance.client.removeChannel(channel);
-    }
-    super.dispose();
-  }
-
-  List<Map<String, dynamic>> get _visibleMembers =>
-      _memberSection == 'All sections'
-      ? _members
-      : _members
-            .where((member) => member['section'] == _memberSection)
-            .toList();
-
-  String _largestSection() {
-    if (_members.isEmpty) return '—';
-    final counts = <String, int>{};
-    for (final member in _members) {
-      final section = member['section']?.toString() ?? 'Unknown';
-      counts[section] = (counts[section] ?? 0) + 1;
-    }
-    return counts.entries.reduce((a, b) => a.value >= b.value ? a : b).key;
-  }
-
-  Future<void> _exportMembers() async {
-    final workbook = Excel.createExcel();
-    final sheet = workbook['Members'];
-    sheet.appendRow([
-      TextCellValue('Name'),
-      TextCellValue('Phone'),
-      TextCellValue('Section'),
-      TextCellValue('Registered'),
-    ]);
-    for (final member in _visibleMembers) {
-      sheet.appendRow([
-        TextCellValue(member['name']?.toString() ?? ''),
-        TextCellValue(member['phone']?.toString() ?? ''),
-        TextCellValue(member['section']?.toString() ?? ''),
-        TextCellValue(member['registered_at']?.toString() ?? ''),
-      ]);
-    }
-    final bytes = workbook.encode();
-    if (bytes == null || !mounted) return;
-    await SharePlus.instance.share(
-      ShareParams(
-        title: 'RCZ Kanyama members',
-        text: 'RCZ - Kanyama member register',
-        files: [
-          XFile.fromData(
-            Uint8List.fromList(bytes),
-            name: 'rcz_kanyama_members.xlsx',
-            mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _cleanupExpiredPhotos() async {
-    final client = Supabase.instance.client;
-    final expired = await client
-        .from('church_notices')
-        .select('id,photo_path')
-        .not('photo_path', 'is', null)
-        .lt('photo_expires_at', DateTime.now().toUtc().toIso8601String());
-    for (final row in expired) {
-      final path = row['photo_path']?.toString();
-      if (path != null && path.isNotEmpty) {
-        await client.storage.from('notice-photos').remove([path]);
-      }
-      await client
-          .from('church_notices')
-          .update({
-            'photo_url': null,
-            'photo_path': null,
-            'photo_expires_at': null,
-          })
-          .eq('id', row['id']);
-    }
-  }
-
-  Future<void> _compose([Map<String, dynamic>? existing]) async {
-    final title = TextEditingController(
-      text: existing?['title']?.toString() ?? '',
-    );
-    final body = TextEditingController(
-      text: existing?['body']?.toString() ?? '',
-    );
-    var category = existing?['category']?.toString() ?? 'Announcement';
-    XFile? photo;
-    DateTime? eventDate = DateTime.tryParse(
-      existing?['event_date']?.toString() ?? '',
-    );
-    final categories = [
-      'Announcement',
-      'Event',
-      'Funeral',
-      'Marriage',
-      'Service update',
-      'Other',
-    ];
-    final publish = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          title: Text(existing == null ? 'Create notice' : 'Edit notice'),
-          content: SizedBox(
-            width: double.maxFinite,
-            height: MediaQuery.sizeOf(context).height * .62,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  DropdownButtonFormField<String>(
-                    initialValue: categories.contains(category)
-                        ? category
-                        : 'Announcement',
-                    decoration: const InputDecoration(labelText: 'Notice type'),
-                    items: categories
-                        .map(
-                          (item) =>
-                              DropdownMenuItem(value: item, child: Text(item)),
-                        )
-                        .toList(),
-                    onChanged: (value) => setDialogState(
-                      () => category = value ?? 'Announcement',
-                    ),
-                  ),
-                  ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    leading: const Icon(Icons.calendar_month_outlined),
-                    title: const Text('Event date (optional)'),
-                    subtitle: Text(
-                      eventDate == null
-                          ? 'No date selected'
-                          : '${eventDate!.day}/${eventDate!.month}/${eventDate!.year}',
-                    ),
-                    trailing: const Icon(Icons.edit_calendar_outlined),
-                    onTap: () async {
-                      final picked = await showDatePicker(
-                        context: dialogContext,
-                        initialDate: eventDate ?? DateTime.now(),
-                        firstDate: DateTime(2020),
-                        lastDate: DateTime(2100),
-                      );
-                      if (picked != null) {
-                        setDialogState(() => eventDate = picked);
-                      }
-                    },
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: title,
-                    textCapitalization: TextCapitalization.sentences,
-                    onChanged: (_) => setDialogState(() {}),
-                    decoration: const InputDecoration(labelText: 'Title'),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: body,
-                    minLines: 10,
-                    maxLines: 16,
-                    onChanged: (_) => setDialogState(() {}),
-                    textCapitalization: TextCapitalization.sentences,
-                    decoration: const InputDecoration(labelText: 'Full notice'),
-                  ),
-                  const SizedBox(height: 14),
-                  ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    leading: const Icon(Icons.photo_camera_outlined),
-                    title: Text(
-                      photo == null ? 'Add a photo' : 'Photo selected',
-                    ),
-                    subtitle: const Text('Photos are kept for 7 days'),
-                    trailing: photo == null
-                        ? const Icon(Icons.add_photo_alternate_outlined)
-                        : IconButton(
-                            tooltip: 'Remove photo',
-                            onPressed: () => setDialogState(() => photo = null),
-                            icon: const Icon(Icons.close),
-                          ),
-                    onTap: () async {
-                      final picked = await ImagePicker().pickImage(
-                        source: ImageSource.gallery,
-                        imageQuality: 82,
-                        maxWidth: 1800,
-                      );
-                      if (picked != null) {
-                        setDialogState(() => photo = picked);
-                      }
-                    },
-                  ),
-                ],
-              ),
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext, false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: title.text.trim().isEmpty || body.text.trim().isEmpty
-                  ? null
-                  : () => Navigator.pop(dialogContext, true),
-              child: const Text('Publish'),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (publish != true) {
-      title.dispose();
-      body.dispose();
-      return;
-    }
-    try {
-      final client = Supabase.instance.client;
-      final Map<String, dynamic> data = {
-        'title': title.text.trim(),
-        'body': body.text.trim(),
-        'category': category,
-        'event_date': eventDate?.toIso8601String(),
-        'is_published': true,
-      };
-      if (photo != null) {
-        final extension = photo!.name.split('.').last.toLowerCase();
-        final path =
-            '${client.auth.currentUser!.id}/${DateTime.now().microsecondsSinceEpoch}.$extension';
-        final bytes = await photo!.readAsBytes();
-        await client.storage
-            .from('notice-photos')
-            .uploadBinary(
-              path,
-              bytes,
-              fileOptions: FileOptions(
-                contentType: 'image/$extension',
-                upsert: false,
-              ),
-            );
-        data['photo_path'] = path;
-        data['photo_url'] = client.storage
-            .from('notice-photos')
-            .getPublicUrl(path);
-        data['photo_expires_at'] = DateTime.now()
-            .toUtc()
-            .add(const Duration(days: 7))
-            .toIso8601String();
-      }
-      if (existing == null) {
-        data['created_by'] = client.auth.currentUser!.id;
-        await client.from('church_notices').insert(data);
-      } else {
-        await client
-            .from('church_notices')
-            .update(data)
-            .eq('id', existing['id']);
-      }
-      _message('Notice published.');
-      await _load();
-    } on PostgrestException catch (error) {
-      _message('Could not publish notice: ${error.message}');
-    } catch (error) {
-      _message('Could not publish notice. Please try again.');
-      debugPrint('Notice save: $error');
-    } finally {
-      title.dispose();
-      body.dispose();
-    }
-  }
-
-  Future<void> _delete(Map<String, dynamic> item) async {
-    final confirm = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Delete notice?'),
-        content: const Text(
-          'This notice will be removed from the church notices page.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: Theme.of(context).colorScheme.error,
-            ),
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Delete'),
-          ),
-        ],
-      ),
-    );
-    if (confirm != true) return;
-    try {
-      await Supabase.instance.client
-          .from('church_notices')
-          .delete()
-          .eq('id', item['id']);
-      await _load();
-      _message('Notice deleted.');
-    } catch (error) {
-      _message('Could not delete this notice.');
-      debugPrint('Notice delete: $error');
-    }
-  }
-
-  void _message(String value) {
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(value)));
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('Secretariat dashboard'),
-        actions: [
-          IconButton(
-            tooltip: 'Sign out',
-            onPressed: () async {
-              await Supabase.instance.client.auth.signOut();
-              if (!context.mounted) return;
-              Navigator.of(context).pop();
-            },
-            icon: const Icon(Icons.logout),
-          ),
-        ],
-      ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: () => _compose(),
-        icon: const Icon(Icons.add),
-        label: const Text('New notice'),
-      ),
-      body: RefreshIndicator(
-        onRefresh: _load,
-        child: _loading
-            ? const Center(child: CircularProgressIndicator())
-            : ListView(
-                physics: const AlwaysScrollableScrollPhysics(),
-                padding: const EdgeInsets.fromLTRB(20, 12, 20, 100),
-                children: [
-                  Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(18),
-                      child: Row(
-                        children: [
-                          CircleAvatar(
-                            radius: 25,
-                            child: Icon(
-                              widget.role == 'SEC'
-                                  ? Icons.assignment_ind_outlined
-                                  : Icons.verified_user_outlined,
-                            ),
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  widget.displayName,
-                                  style: const TextStyle(
-                                    fontWeight: FontWeight.w800,
-                                  ),
-                                ),
-                                Text(
-                                  widget.role == 'SEC'
-                                      ? 'Secretary'
-                                      : 'Vice Secretary',
-                                ),
-                              ],
-                            ),
-                          ),
-                          Text('${_items.length} notices'),
-                        ],
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  Text(
-                    'Member overview',
-                    style: Theme.of(context).textTheme.titleLarge
-                        ?.copyWith(fontWeight: FontWeight.w800),
-                  ),
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: _DashboardMetric(
-                          label: 'Registered',
-                          value: '${_members.length}',
-                          icon: Icons.groups_outlined,
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: _DashboardMetric(
-                          label: 'Largest section',
-                          value: _largestSection(),
-                          icon: Icons.insights_outlined,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  Card(
-                    child: Column(
-                      children: [
-                        ListTile(
-                          leading: const Icon(Icons.fact_check_outlined),
-                          title: const Text('Member recovery requests'),
-                          subtitle: Text(
-                            '${_recoveryRequests.length} awaiting review',
-                          ),
-                        ),
-                        if (_recoveryRequests.isEmpty)
-                          const Padding(
-                            padding: EdgeInsets.fromLTRB(16, 0, 16, 16),
-                            child: Text(
-                              'There are no pending recovery requests.',
-                            ),
-                          )
-                        else
-                          ..._recoveryRequests.map((request) {
-                            final candidates = _recoveryCandidates(request);
-                            final name =
-                                request['submitted_name']?.toString() ??
-                                'Unknown name';
-                            final reason = _recoveryReasonLabel(
-                              request['reason']?.toString() ?? '',
-                            );
-                            return Column(
-                              children: [
-                                const Divider(height: 1),
-                                ListTile(
-                                  title: Text(name),
-                                  subtitle: Text(
-                                    'Phone: ${request['submitted_phone'] ?? 'Unknown'} • '
-                                    'Section: ${request['submitted_section'] ?? 'Unknown'}\n'
-                                    '$reason • ${candidates.length} possible existing record(s)',
-                                  ),
-                                ),
-                                Padding(
-                                  padding: const EdgeInsets.fromLTRB(
-                                    12,
-                                    0,
-                                    12,
-                                    12,
-                                  ),
-                                  child: Wrap(
-                                    alignment: WrapAlignment.end,
-                                    spacing: 8,
-                                    children: [
-                                      if (candidates.isNotEmpty)
-                                        FilledButton.tonal(
-                                          onPressed: () =>
-                                              _reviewRecoveryRequest(
-                                                request,
-                                                'reconnect',
-                                              ),
-                                          child: const Text(
-                                            'Reconnect existing',
-                                          ),
-                                        ),
-                                      TextButton(
-                                        onPressed: () => _reviewRecoveryRequest(
-                                          request,
-                                          'register_new',
-                                        ),
-                                        child: const Text('Register as new'),
-                                      ),
-                                      TextButton(
-                                        onPressed: () => _reviewRecoveryRequest(
-                                          request,
-                                          'reject',
-                                        ),
-                                        child: const Text('Reject'),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ],
-                            );
-                          }),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  Card(
-                    child: Column(
-                      children: [
-                        ListTile(
-                          leading: const Icon(Icons.table_view_outlined),
-                          title: const Text('Member register'),
-                          subtitle: Text(
-                            '${_visibleMembers.length} members shown',
-                          ),
-                          trailing: FilledButton.tonalIcon(
-                            onPressed: _members.isEmpty ? null : _exportMembers,
-                            icon: const Icon(Icons.file_download_outlined),
-                            label: const Text('Excel'),
-                          ),
-                        ),
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-                          child: DropdownButtonFormField<String>(
-                            initialValue: _memberSection,
-                            decoration: const InputDecoration(
-                              labelText: 'Filter by section',
-                            ),
-                            items: ['All sections', ..._sections]
-                                .map(
-                                  (section) => DropdownMenuItem(
-                                    value: section,
-                                    child: Text(section),
-                                  ),
-                                )
-                                .toList(),
-                            onChanged: (value) {
-                              if (value != null) {
-                                setState(() => _memberSection = value);
-                              }
-                            },
-                          ),
-                        ),
-                        if (_visibleMembers.isEmpty)
-                          const Padding(
-                            padding: EdgeInsets.all(20),
-                            child: Text('No registered members in this view.'),
-                          )
-                        else
-                          SingleChildScrollView(
-                            scrollDirection: Axis.horizontal,
-                            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                            child: DataTable(
-                              columns: const [
-                                DataColumn(label: Text('Name')),
-                                DataColumn(label: Text('Phone')),
-                                DataColumn(label: Text('Section')),
-                              ],
-                              rows: _visibleMembers
-                                  .map(
-                                    (member) => DataRow(
-                                      cells: [
-                                        DataCell(
-                                          Text(
-                                            member['name']?.toString() ?? '',
-                                          ),
-                                        ),
-                                        DataCell(
-                                          Text(
-                                            member['phone']?.toString() ?? '',
-                                          ),
-                                        ),
-                                        DataCell(
-                                          Text(
-                                            member['section']?.toString() ?? '',
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  )
-                                  .toList(),
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 20),
-                  Text(
-                    'Manage church communications',
-                    style: Theme.of(context).textTheme.titleLarge
-                        ?.copyWith(fontWeight: FontWeight.w800),
-                  ),
-                  const SizedBox(height: 10),
-                  if (_items.isEmpty)
-                    const _EmptyState(
-                      icon: Icons.campaign_outlined,
-                      title: 'No notices published',
-                      message:
-                          'Use New notice to publish the first church update.',
-                    )
-                  else
-                    ..._items.map(
-                      (item) => Card(
-                        margin: const EdgeInsets.only(bottom: 10),
-                        child: ListTile(
-                          title: Text(item['title']?.toString() ?? ''),
-                          subtitle: Text(
-                            '${item['category'] ?? 'Announcement'} • ${item['event_date']?.toString().split('T').first ?? 'No event date'}',
-                          ),
-                          trailing: PopupMenuButton<String>(
-                            onSelected: (value) {
-                              if (value == 'edit') _compose(item);
-                              if (value == 'delete') _delete(item);
-                            },
-                            itemBuilder: (_) => const [
-                              PopupMenuItem(value: 'edit', child: Text('Edit')),
-                              PopupMenuItem(
-                                value: 'delete',
-                                child: Text('Delete'),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-      ),
-    );
-  }
-}
-
 class _EditProfileDialog extends StatefulWidget {
   const _EditProfileDialog({
     required this.name,
@@ -5574,15 +5170,23 @@ class _EditProfileDialogState extends State<_EditProfileDialog> {
 
   Future<void> _save() async {
     final updatedName = _nameController.text.trim();
-    final updatedPhone = _phoneController.text.trim();
+    final String updatedPhone;
+    try {
+      updatedPhone = normalizeZambianPhone(_phoneController.text);
+    } on FormatException {
+      _showMessage(
+        'Enter a valid Zambian number, for example 0971234567 or '
+        '+260971234567.',
+      );
+      return;
+    }
 
     if (updatedName.length < 2) {
       _showMessage('Please enter your full name.');
       return;
     }
-
-    if (!RegExp(r'^0\d{9}$').hasMatch(updatedPhone)) {
-      _showMessage('Enter a valid 10-digit Zambian number starting with 0.');
+    if (!memberSections.contains(_selectedSection)) {
+      _showMessage('Please choose your section.');
       return;
     }
 
@@ -5593,14 +5197,14 @@ class _EditProfileDialogState extends State<_EditProfileDialog> {
 
       if (!mounted) return;
       Navigator.pop(context, true);
-    } catch (error) {
-      debugPrint('Member profile update failed: $error');
+    } catch (error, stackTrace) {
+      logAppError('Update member profile', error, stackTrace);
       if (!mounted) return;
       setState(() => _saving = false);
       _showMessage(
-        error is _SecretariatReviewRequired
-            ? 'This change needs Secretariat verification. Your existing member record was not changed.'
-            : 'Your profile could not be updated. Check your connection and try again.',
+        error is MemberSecretariatReviewRequired
+            ? memberSecretariatReviewMessage
+            : memberReconnectionErrorMessage(error),
       );
     }
   }
@@ -5625,10 +5229,10 @@ class _EditProfileDialogState extends State<_EditProfileDialog> {
             TextField(
               controller: _phoneController,
               keyboardType: TextInputType.phone,
-              maxLength: 10,
+              maxLength: 20,
               decoration: const InputDecoration(
                 labelText: 'Mobile number',
-                hintText: '0971234567',
+                hintText: '0971234567 or +260971234567',
                 prefixIcon: Icon(Icons.phone_outlined),
                 counterText: '',
               ),
@@ -5636,6 +5240,7 @@ class _EditProfileDialogState extends State<_EditProfileDialog> {
             const SizedBox(height: 14),
             DropdownButtonFormField<String>(
               initialValue: _selectedSection,
+              isExpanded: true,
               decoration: const InputDecoration(
                 labelText: 'Congregation section',
                 prefixIcon: Icon(Icons.groups_outlined),
@@ -5682,9 +5287,10 @@ class MorePage extends StatelessWidget {
     required this.section,
     required this.phone,
     required this.isGuest,
+    required this.onOpenPage,
     required this.onSaveProfile,
     required this.onBecomeMember,
-    required this.onCheckMemberStatus,
+    required this.onRecover,
     required this.isDark,
     required this.preferences,
     required this.onToggleTheme,
@@ -5696,10 +5302,12 @@ class MorePage extends StatelessWidget {
   final String section;
   final String phone;
   final bool isGuest;
+  final ValueChanged<int> onOpenPage;
   final Future<void> Function(String name, String phone, String section)
   onSaveProfile;
   final VoidCallback onBecomeMember;
-  final Future<String> Function() onCheckMemberStatus;
+  final Future<void> Function(String name, String phone, String section)
+  onRecover;
   final bool isDark;
   final SharedPreferences preferences;
   final VoidCallback onToggleTheme;
@@ -5803,12 +5411,12 @@ class MorePage extends StatelessWidget {
     }
   }
 
-  Future<void> _checkMemberStatus(BuildContext context) async {
-    final message = await onCheckMemberStatus();
-    if (context.mounted) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(message)));
-    }
+  Future<void> _openRecovery(BuildContext context) async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => MemberRecoveryPage(onRecover: onRecover),
+      ),
+    );
   }
 
   @override
@@ -5826,31 +5434,27 @@ class MorePage extends StatelessWidget {
               child: Padding(
                 padding: const EdgeInsets.all(16),
                 child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     const ListTile(
                       contentPadding: EdgeInsets.zero,
-                      leading: CircleAvatar(
-                        child: Icon(Icons.person_outline_rounded),
-                      ),
-                      title: Text('Guest access'),
+                      leading: CircleAvatar(child: Icon(Icons.restore_rounded)),
+                      title: Text('Already a member?'),
                       subtitle: Text(
-                        'You can use the app while a member registration or recovery is reviewed.',
+                        'Recover your existing membership on this phone with '
+                        'your full name, phone number and section.',
                       ),
                     ),
-                    Wrap(
-                      alignment: WrapAlignment.end,
-                      spacing: 8,
-                      children: [
-                        TextButton(
-                          onPressed: () => _checkMemberStatus(context),
-                          child: const Text('Check status'),
-                        ),
-                        FilledButton.tonal(
-                          onPressed: onBecomeMember,
-                          child: const Text('Register'),
-                        ),
-                      ],
+                    const SizedBox(height: 8),
+                    FilledButton.icon(
+                      onPressed: () => _openRecovery(context),
+                      icon: const Icon(Icons.restore_rounded),
+                      label: const Text('Recover My Membership'),
+                    ),
+                    const SizedBox(height: 8),
+                    OutlinedButton(
+                      onPressed: onBecomeMember,
+                      child: const Text('Register as a new member'),
                     ),
                   ],
                 ),
@@ -5986,18 +5590,7 @@ class MorePage extends StatelessWidget {
                   ),
                 ),
                 const _SettingsDivider(),
-                _SettingsTile(
-                  icon: Icons.forum_outlined,
-                  title: 'Church WhatsApp group',
-                  subtitle: 'Stay connected with the congregation',
-                  external: true,
-                  onTap: () => launchUrl(
-                    Uri.parse(
-                      'https://chat.whatsapp.com/KcKMEjhMR4P8bmyRwBr8lz',
-                    ),
-                    mode: LaunchMode.externalApplication,
-                  ),
-                ),
+                const _ChurchWhatsAppTile(),
                 const _SettingsDivider(),
                 _SettingsTile(
                   icon: Icons.location_on_outlined,
@@ -6006,6 +5599,43 @@ class MorePage extends StatelessWidget {
                   external: true,
                   onTap: () => _openMap(context),
                 ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 22),
+          const _SettingsLabel('YOUR LIBRARY'),
+          const SizedBox(height: 9),
+          Card(
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              children: [
+                _SettingsTile(
+                  icon: Icons.edit_note_rounded,
+                  title: 'Private notes',
+                  subtitle: 'Your saved reflections and study notes',
+                  onTap: () => onOpenPage(3),
+                ),
+                const _SettingsDivider(),
+                _SettingsTile(
+                  icon: Icons.campaign_outlined,
+                  title: 'Church notices',
+                  subtitle: 'Official announcements and updates',
+                  onTap: () => onOpenPage(4),
+                ),
+                if (!isGuest) ...[
+                  const _SettingsDivider(),
+                  _SettingsTile(
+                    icon: Icons.volunteer_activism_outlined,
+                    title: 'My Treasury',
+                    subtitle:
+                        'View verified contributions, receipts and tithe card',
+                    onTap: () => Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => const TreasuryMemberPage(),
+                      ),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -6072,6 +5702,17 @@ class MorePage extends StatelessWidget {
                   onTap: () => Navigator.of(context).push(
                     MaterialPageRoute<void>(
                       builder: (_) => const MediaTeamAccessPage(),
+                    ),
+                  ),
+                ),
+                const _SettingsDivider(),
+                _SettingsTile(
+                  icon: Icons.account_balance_outlined,
+                  title: 'Treasury Access',
+                  subtitle: 'Apply, sign in or check your approval status',
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => const TreasuryAccessPage(),
                     ),
                   ),
                 ),
@@ -6253,6 +5894,120 @@ class _SettingsTile extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+/// Dynamic congregation WhatsApp invitation tile for the More page.
+///
+/// The link is read from `public.media_public_settings` when the page opens
+/// and fetched again at tap time so published changes take effect without an
+/// app release. There is no hardcoded fallback link.
+class _ChurchWhatsAppTile extends StatefulWidget {
+  const _ChurchWhatsAppTile();
+
+  @override
+  State<_ChurchWhatsAppTile> createState() => _ChurchWhatsAppTileState();
+}
+
+class _ChurchWhatsAppTileState extends State<_ChurchWhatsAppTile> {
+  late final WhatsAppInvitationService _service = WhatsAppInvitationService(
+    Supabase.instance.client,
+  );
+  WhatsAppInvitation? _invitation;
+  bool _loading = true;
+  bool _opening = false;
+  int _loadGeneration = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  Future<void> _load() async {
+    final generation = ++_loadGeneration;
+    if (mounted) setState(() => _loading = true);
+    final invitation = await _service.fetchInvitation();
+    if (!mounted || generation != _loadGeneration) return;
+    setState(() {
+      _invitation = invitation;
+      _loading = false;
+    });
+  }
+
+  Future<void> _open() async {
+    if (_opening) return;
+    setState(() => _opening = true);
+    final invitation = await _service.fetchInvitation();
+    if (!mounted) return;
+    setState(() => _invitation = invitation);
+    try {
+      final uri = invitation.uri;
+      if (!invitation.isConfigured || uri == null) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context)
+          ..clearSnackBars()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(unconfiguredWhatsAppLinkMessage(invitation)),
+            ),
+          );
+        return;
+      }
+      final opened = await launchUrl(uri, mode: LaunchMode.externalApplication);
+      if (!opened && mounted) {
+        ScaffoldMessenger.of(context)
+          ..clearSnackBars()
+          ..showSnackBar(
+            const SnackBar(
+              content: Text(
+                'The WhatsApp group link could not be opened on this device.',
+              ),
+            ),
+          );
+      }
+    } catch (error, stackTrace) {
+      logAppError('Open church WhatsApp group link', error, stackTrace);
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..clearSnackBars()
+          ..showSnackBar(
+            const SnackBar(
+              content: Text(
+                'The WhatsApp group link could not be opened on this device.',
+              ),
+            ),
+          );
+      }
+    } finally {
+      if (mounted) setState(() => _opening = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final invitation = _invitation;
+    final String subtitle;
+    if (_loading) {
+      subtitle = 'Checking the current invitation…';
+    } else if (_opening) {
+      subtitle = 'Opening the current invitation…';
+    } else if (invitation?.isConfigured == true) {
+      subtitle = invitation!.url!;
+    } else if (invitation?.status == WhatsAppInvitationStatus.notConfigured) {
+      subtitle = 'Invitation link not configured yet';
+    } else if (invitation?.status == WhatsAppInvitationStatus.invalid) {
+      subtitle = 'Invitation link is not available';
+    } else {
+      subtitle = 'Invitation link is unavailable right now';
+    }
+    return _SettingsTile(
+      icon: Icons.forum_outlined,
+      title: 'Church WhatsApp group',
+      subtitle: subtitle,
+      external: true,
+      onTap: _open,
     );
   }
 }
@@ -6934,58 +6689,6 @@ class AppPage extends StatelessWidget {
   }
 }
 
-class _DashboardMetric extends StatelessWidget {
-  const _DashboardMetric({
-    required this.label,
-    required this.value,
-    required this.icon,
-  });
-
-  final String label;
-  final String value;
-  final IconData icon;
-
-  @override
-  Widget build(BuildContext context) {
-    return Card(
-      margin: EdgeInsets.zero,
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Row(
-          children: [
-            _TintIcon(icon: icon, size: 36, radius: 10),
-            const SizedBox(width: 11),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                      fontSize: 10.5,
-                    ),
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    value,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.titleMedium
-                        ?.copyWith(fontWeight: FontWeight.w800),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
 class _HomeHeader extends StatelessWidget {
   const _HomeHeader({
     required this.initials,
@@ -7240,12 +6943,12 @@ class _VerseShowcase extends StatelessWidget {
       clipBehavior: Clip.antiAlias,
       decoration: BoxDecoration(
         gradient: AppDecor.heroGradient(context),
-        borderRadius: BorderRadius.circular(24),
+        borderRadius: BorderRadius.circular(AppRadii.card),
         boxShadow: [
           BoxShadow(
-            color: AppColors.navyDeep.withValues(alpha: .22),
-            blurRadius: 28,
-            offset: const Offset(0, 14),
+            color: AppColors.navyDeep.withValues(alpha: .14),
+            blurRadius: 18,
+            offset: const Offset(0, 7),
           ),
         ],
       ),
@@ -7256,7 +6959,7 @@ class _VerseShowcase extends StatelessWidget {
             top: -26,
             child: Icon(
               Icons.format_quote_rounded,
-              size: 150,
+              size: 120,
               color: Colors.white.withValues(alpha: .06),
             ),
           ),
@@ -7267,7 +6970,7 @@ class _VerseShowcase extends StatelessWidget {
             child: Container(width: 3, color: AppColors.gold),
           ),
           Padding(
-            padding: const EdgeInsets.fromLTRB(22, 20, 16, 20),
+            padding: const EdgeInsets.fromLTRB(20, 18, 14, 18),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -7314,11 +7017,11 @@ class _VerseShowcase extends StatelessWidget {
                 ),
                 const SizedBox(height: 10),
                 AnimatedSize(
-                  duration: const Duration(milliseconds: 350),
+                  duration: AppMotion.duration(context, AppMotion.content),
                   curve: Curves.easeOutCubic,
                   alignment: Alignment.topCenter,
                   child: AnimatedSwitcher(
-                    duration: const Duration(milliseconds: 450),
+                    duration: AppMotion.duration(context, AppMotion.content),
                     switchInCurve: Curves.easeOut,
                     switchOutCurve: Curves.easeIn,
                     layoutBuilder: (currentChild, previousChildren) => Stack(
@@ -7356,21 +7059,28 @@ class _VerseShowcase extends StatelessWidget {
                         const SizedBox(height: 18),
                         Row(
                           children: [
-                            Text(
-                              verse.$2.toUpperCase(),
-                              style: Theme.of(context).textTheme.labelSmall
-                                  ?.copyWith(
-                                    color: AppColors.goldLight,
-                                    letterSpacing: 1.6,
-                                  ),
+                            Expanded(
+                              child: Text(
+                                verse.$2.toUpperCase(),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.labelSmall
+                                    ?.copyWith(
+                                      color: AppColors.goldLight,
+                                      letterSpacing: 1.6,
+                                    ),
+                              ),
                             ),
-                            const Spacer(),
+                            const SizedBox(width: 8),
                             Row(
                               mainAxisSize: MainAxisSize.min,
                               children: List.generate(total, (dot) {
                                 final active = dot == index;
                                 return AnimatedContainer(
-                                  duration: const Duration(milliseconds: 250),
+                                  duration: AppMotion.duration(
+                                    context,
+                                    AppMotion.tap,
+                                  ),
                                   width: active ? 14 : 5,
                                   height: 5,
                                   margin: const EdgeInsets.only(left: 5),
@@ -7545,62 +7255,65 @@ class _QuickActionGrid extends StatelessWidget {
       (Icons.edit_note_outlined, 'Notes', 'Your reflections', 3),
       (Icons.campaign_outlined, 'Notices', 'From the office', 4),
     ];
-    return GridView.builder(
-      shrinkWrap: true,
-      physics: const NeverScrollableScrollPhysics(),
-      itemCount: actions.length,
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: 2,
-        mainAxisSpacing: 10,
-        crossAxisSpacing: 10,
-        childAspectRatio: 1.95,
-      ),
-      itemBuilder: (_, index) {
-        final action = actions[index];
-        return Card(
-          clipBehavior: Clip.antiAlias,
-          child: InkWell(
-            onTap: () => onOpenPage(action.$4),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-              child: Row(
-                children: [
-                  _TintIcon(icon: action.$1, size: 36, radius: 11),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          action.$2,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.titleSmall,
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          action.$3,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.bodySmall
-                              ?.copyWith(
-                                color: colors.onSurfaceVariant,
-                                fontSize: 11,
-                              ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  Icon(
-                    Icons.chevron_right_rounded,
-                    size: 17,
-                    color: colors.onSurfaceVariant.withValues(alpha: .6),
-                  ),
-                ],
-              ),
-            ),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final columns = constraints.maxWidth >= 720 ? 4 : 2;
+        return GridView.builder(
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          itemCount: actions.length,
+          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: columns,
+            mainAxisSpacing: 10,
+            crossAxisSpacing: 10,
+            childAspectRatio: 1.95,
           ),
+          itemBuilder: (_, index) {
+            final action = actions[index];
+            return InkWell(
+              borderRadius: BorderRadius.circular(AppRadii.field),
+              onTap: () => onOpenPage(action.$4),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                child: Row(
+                  children: [
+                    _TintIcon(icon: action.$1, size: 36, radius: 11),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            action.$2,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.titleSmall,
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            action.$3,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.bodySmall
+                                ?.copyWith(
+                                  color: colors.onSurfaceVariant,
+                                  fontSize: 11,
+                                ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Icon(
+                      Icons.chevron_right_rounded,
+                      size: 17,
+                      color: colors.onSurfaceVariant.withValues(alpha: .6),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
         );
       },
     );
@@ -7614,104 +7327,56 @@ class _BiblePromoCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
     return Material(
-      color: Colors.transparent,
-      child: Ink(
-        decoration: BoxDecoration(
-          gradient: AppDecor.heroGradient(context),
-          borderRadius: BorderRadius.circular(22),
-        ),
-        child: InkWell(
-          onTap: onTap,
-          borderRadius: BorderRadius.circular(22),
-          child: Stack(
-            clipBehavior: Clip.antiAlias,
+      color: colors.primaryContainer.withValues(alpha: .58),
+      borderRadius: BorderRadius.circular(AppRadii.card),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(AppRadii.card),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 15, 16, 15),
+          child: Row(
             children: [
-              Positioned(
-                right: -12,
-                bottom: -18,
-                child: Icon(
-                  Icons.auto_stories_rounded,
-                  size: 124,
-                  color: Colors.white.withValues(alpha: .07),
-                ),
+              _TintIcon(
+                icon: Icons.menu_book_rounded,
+                size: 46,
+                radius: 14,
+                background: colors.surface,
+                foreground: colors.primary,
               ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 20, 20, 20),
+              const SizedBox(width: 14),
+              Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'SCRIPTURE LIBRARY',
+                      'OPEN SCRIPTURE',
                       style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                        color: AppColors.goldLight,
-                        letterSpacing: 1.8,
+                        color: colors.secondary,
+                        letterSpacing: 1.4,
                       ),
                     ),
-                    const SizedBox(height: 10),
-                    const Text(
-                      'The Word,\nalways with you.',
-                      style: TextStyle(
-                        fontFamily: 'SourceSerif4',
-                        fontSize: 26,
-                        height: 1.14,
-                        fontWeight: FontWeight.w600,
-                        color: Colors.white,
-                        letterSpacing: -.2,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
+                    const SizedBox(height: 3),
                     Text(
-                      'Read the Bible in Chichewa and English — available '
-                      'offline once downloaded.',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        height: 1.5,
-                        color: Colors.white.withValues(alpha: .72),
-                      ),
+                      'Read the Bible',
+                      style: Theme.of(context).textTheme.titleMedium
+                          ?.copyWith(color: colors.onPrimaryContainer),
                     ),
-                    const SizedBox(height: 16),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 9,
-                      ),
-                      decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: .12),
-                        borderRadius: BorderRadius.circular(AppRadii.pill),
-                        border: Border.all(
-                          color: Colors.white.withValues(alpha: .14),
-                        ),
-                      ),
-                      child: const Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.menu_book_rounded,
-                            size: 15,
-                            color: Colors.white,
-                          ),
-                          SizedBox(width: 7),
-                          Text(
-                            'Open Bible',
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontWeight: FontWeight.w700,
-                              fontSize: 12.5,
-                            ),
-                          ),
-                          SizedBox(width: 6),
-                          Icon(
-                            Icons.arrow_forward_rounded,
-                            size: 15,
-                            color: Colors.white,
-                          ),
-                        ],
+                    const SizedBox(height: 2),
+                    Text(
+                      'Chichewa and English • available offline',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: colors.onPrimaryContainer.withValues(alpha: .76),
                       ),
                     ),
                   ],
                 ),
               ),
+              const SizedBox(width: 8),
+              Icon(Icons.arrow_forward_rounded, color: colors.primary),
             ],
           ),
         ),

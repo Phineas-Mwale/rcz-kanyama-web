@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../../core/app_error.dart';
 import 'media_team_dashboard_page.dart';
 
 class MediaTeamAccessPage extends StatefulWidget {
@@ -60,10 +61,10 @@ class _MediaTeamAccessPageState extends State<MediaTeamAccessPage> {
         await _checkAccess(user.id);
         return;
       }
-    } catch (error) {
+    } catch (error, stackTrace) {
       // A stored session can fail to load on a flaky connection. The sign-in
       // form is still usable, so do not block the page.
-      debugPrint('Media Team session check failed: $error');
+      logAppError('Check Media Team session', error, stackTrace);
     } finally {
       if (mounted) setState(() => _checkingSession = false);
     }
@@ -151,19 +152,9 @@ class _MediaTeamAccessPageState extends State<MediaTeamAccessPage> {
           await _checkAccess(user.id);
         }
       }
-    } on AuthException catch (error) {
-      _message(error.message);
-    } on PostgrestException catch (error) {
-      _setStatus(
-        'Account authenticated, but Media Team access could not be checked: ${error.message}',
-        isError: true,
-      );
-    } catch (error) {
-      _setStatus(
-        'Could not complete the request. Check your connection and try again.',
-        isError: true,
-      );
-      debugPrint('Media Team access error: $error');
+    } catch (error, stackTrace) {
+      logAppError('Media Team sign-in', error, stackTrace);
+      _setStatus(friendlyErrorMessage(error), isError: true);
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -172,8 +163,8 @@ class _MediaTeamAccessPageState extends State<MediaTeamAccessPage> {
   Future<void> _safeSignOut() async {
     try {
       await Supabase.instance.client.auth.signOut();
-    } catch (error) {
-      debugPrint('Media Team sign-out failed: $error');
+    } catch (error, stackTrace) {
+      logAppError('Media Team sign-out', error, stackTrace);
     }
   }
 
@@ -232,34 +223,11 @@ class _MediaTeamAccessPageState extends State<MediaTeamAccessPage> {
           ),
         ),
       );
-    } on PostgrestException catch (error) {
+    } catch (error, stackTrace) {
+      logAppError('Check Media Team access', error, stackTrace);
       await _safeSignOut();
       if (!mounted) return;
-      if (error.code == 'PGRST205' ||
-          error.message.contains('schema cache') ||
-          error.message.contains('Could not find the table')) {
-        _setStatus(
-          'Media Team access has not been configured in Supabase yet. Ask the church administrator to run the corrective migration.',
-          isError: true,
-        );
-      } else if (error.code == '42501') {
-        _setStatus(
-          'This account is not allowed to read Media Team records.',
-          isError: true,
-        );
-      } else {
-        _setStatus(
-          'Media Team access could not be checked: ${error.message}',
-          isError: true,
-        );
-      }
-    } catch (error) {
-      if (!mounted) return;
-      _setStatus(
-        'Media Team access could not be checked. Check your connection and try again.',
-        isError: true,
-      );
-      debugPrint('Media Team authorisation failed: $error');
+      _setStatus(friendlyErrorMessage(error), isError: true);
     }
   }
 

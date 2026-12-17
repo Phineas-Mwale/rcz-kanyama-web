@@ -18,11 +18,6 @@ migrate_working_dir/
 *.iws
 .idea/
 
-# The .vscode folder contains launch configuration and tasks you configure in
-# VS Code which you may wish to be included in version control, so this line
-# is commented out by default.
-#.vscode/
-
 # Flutter/Dart/Pub related
 **/doc/api/
 **/ios/Flutter/.last_build_id
@@ -30,9 +25,12 @@ migrate_working_dir/
 .flutter-plugins-dependencies
 .pub-cache/
 .pub/
-/supabase/.temp/
-/build/
 /coverage/
+
+# Generated build output. build/web is intentionally kept because the
+# Vercel project serves the committed Flutter web build (see vercel.json).
+/build/*
+!/build/web/
 
 # Symbolication related
 app.*.symbols
@@ -40,34 +38,29 @@ app.*.symbols
 # Obfuscation related
 app.*.map.json
 
-# Android Studio will place build artifacts here
+# Android Studio / Gradle generated files
 /android/app/debug
 /android/app/profile
 /android/app/release
+/android/.gradle/
+/android/.kotlin/
+/android/build/
+/android/local.properties
+/android/app/src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java
 
 # Widget Preview related
 .widget_preview/
-.vercel
+
+# Hosting / environment configuration (machine-specific or secret)
+.vercel/
 .env*
 
-# RCZ Kanyama release files
+# Local release files and installable artifacts
 /release/
+*.apk
+*.aab
+*.ipa
 rcz_web_diagnostics.txt
-/tatus --short
-*.backup-*
-/android/icon_splash_backup_*/
-
-
-# Local release files
-/release/
-/build/
-rcz_web_diagnostics.txt
-tatus --short
-
-# Temporary backups
-/lib/main.dart.backup-*
-/android/icon_splash_backup_*/
-
 
 # Android release signing secrets
 /android/key.properties
@@ -75,10 +68,16 @@ tatus --short
 *.keystore
 
 # Local backups and diagnostic logs
+*.bak
 *.backup_*
 *.backup-*
-*.before_*.bak
+*.before_*
 sermon_*.txt
+/android/icon_splash_backup_*/
 
-# Local administrative scripts
+# Local administrative scripts and data exports
 /reset_accounts.js
+/treasury-personnel-and-member-giving.json
+
+# Source archive used only locally to regenerate assets/bibles/niv.zip
+/Bible-niv-main.zip

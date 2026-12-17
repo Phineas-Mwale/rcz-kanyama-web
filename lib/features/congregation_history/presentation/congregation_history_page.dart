@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../../core/app_error.dart';
 import '../../../theme/app_theme.dart';
 import '../data/congregation_history_repository.dart';
 import '../domain/congregation_history_models.dart';
@@ -46,28 +47,13 @@ class _CongregationHistoryPageState extends State<CongregationHistoryPage> {
           _category = 'All';
         }
       });
-    } catch (error) {
+    } catch (error, stackTrace) {
+      logAppError('Load congregation history', error, stackTrace);
       if (!mounted) return;
-      setState(() => _error = _friendlyError(error));
-      debugPrint('Congregation history could not load: $error');
+      setState(() => _error = friendlyErrorMessage(error));
     } finally {
       if (mounted) setState(() => _loading = false);
     }
-  }
-
-  String _friendlyError(Object error) {
-    if (error is PostgrestException) {
-      if (error.code == 'PGRST205' ||
-          error.message.contains('schema cache') ||
-          error.message.contains('Could not find the table')) {
-        return 'The congregation history archive has not been set up in Supabase yet. Ask the church administrator to run the corrective migration.';
-      }
-      if (error.code == '42501' ||
-          error.message.toLowerCase().contains('permission')) {
-        return 'You do not have permission to view the archive right now.';
-      }
-    }
-    return 'The congregation history could not be opened. Check your internet connection and try again.';
   }
 
   List<String> get _visibleCategories {

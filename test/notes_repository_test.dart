@@ -12,110 +12,118 @@ void main() {
     SharedPreferences.setMockInitialValues({});
   });
 
-  test('existing notes load and are preserved when new notes are added', () async {
-    SharedPreferences.setMockInitialValues({
-      'notes': jsonEncode([
-        {
-          'id': 'legacy-1',
-          'title': 'Old note',
-          'body': '**Keep me**',
-          'updatedAt': '2026-01-01T08:00:00.000',
-          'isPinned': false,
-        },
-      ]),
-    });
-    final preferences = await SharedPreferences.getInstance();
-    final repository = NotesRepository(preferences: preferences);
-
-    await repository.ensureLoaded();
-    expect(repository.notes, hasLength(1));
-    expect(repository.notes.first.body, '**Keep me**');
-
-    await repository.save(
-      Note(
-        id: 'rich-1',
-        title: 'New note',
-        body: 'Plain body',
-        deltaJson: jsonEncode([
+  test(
+    'existing notes load and are preserved when new notes are added',
+    () async {
+      SharedPreferences.setMockInitialValues({
+        'notes': jsonEncode([
           {
-            'insert': 'Plain body',
-            'attributes': {'bold': true},
+            'id': 'legacy-1',
+            'title': 'Old note',
+            'body': '**Keep me**',
+            'updatedAt': '2026-01-01T08:00:00.000',
+            'isPinned': false,
           },
-          {'insert': '\n'},
         ]),
-        updatedAt: DateTime(2026, 3, 1),
-        isPinned: false,
-      ),
-    );
+      });
+      final preferences = await SharedPreferences.getInstance();
+      final repository = NotesRepository(preferences: preferences);
 
-    final reloaded = NotesRepository(preferences: preferences);
-    await reloaded.ensureLoaded();
+      await repository.ensureLoaded();
+      expect(repository.notes, hasLength(1));
+      expect(repository.notes.first.body, '**Keep me**');
 
-    expect(reloaded.notes, hasLength(2));
-    final legacy = reloaded.notes.firstWhere((note) => note.id == 'legacy-1');
-    expect(legacy.body, '**Keep me**');
-    expect(legacy.isRich, isFalse);
-    final rich = reloaded.notes.firstWhere((note) => note.id == 'rich-1');
-    expect(rich.isRich, isTrue);
-    expect(rich.deltaJson, contains('bold'));
-  });
+      await repository.save(
+        Note(
+          id: 'rich-1',
+          title: 'New note',
+          body: 'Plain body',
+          deltaJson: jsonEncode([
+            {
+              'insert': 'Plain body',
+              'attributes': {'bold': true},
+            },
+            {'insert': '\n'},
+          ]),
+          updatedAt: DateTime(2026, 3, 1),
+          isPinned: false,
+        ),
+      );
 
-  test('verse notes are found by translation and reference, not just number', () async {
-    final preferences = await SharedPreferences.getInstance();
-    final repository = NotesRepository(preferences: preferences);
-    await repository.ensureLoaded();
+      final reloaded = NotesRepository(preferences: preferences);
+      await reloaded.ensureLoaded();
 
-    const source = NoteSource(
-      type: 'verse',
-      translationId: 'ccl',
-      translationName: 'Chichewa',
-      bookId: 'psa',
-      bookName: 'Psalms',
-      chapter: 23,
-      verse: 1,
-    );
-    await repository.save(
-      Note(
-        id: 'verse-note',
-        title: 'Psalm 23:1',
-        body: 'The Lord is my shepherd.',
-        deltaJson: jsonEncode([
-          {'insert': 'The Lord is my shepherd.\n'},
-        ]),
-        source: source,
-        updatedAt: DateTime(2026, 3, 2),
-        isPinned: false,
-      ),
-    );
+      expect(reloaded.notes, hasLength(2));
+      final legacy = reloaded.notes.firstWhere((note) => note.id == 'legacy-1');
+      expect(legacy.body, '**Keep me**');
+      expect(legacy.isRich, isFalse);
+      final rich = reloaded.notes.firstWhere((note) => note.id == 'rich-1');
+      expect(rich.isRich, isTrue);
+      expect(rich.deltaJson, contains('bold'));
+    },
+  );
 
-    expect(
-      repository.findByVerse(
+  test(
+    'verse notes are found by translation and reference, not just number',
+    () async {
+      final preferences = await SharedPreferences.getInstance();
+      final repository = NotesRepository(preferences: preferences);
+      await repository.ensureLoaded();
+
+      const source = NoteSource(
+        type: 'verse',
         translationId: 'ccl',
+        translationName: 'Chichewa',
         bookId: 'psa',
+        bookName: 'Psalms',
         chapter: 23,
         verse: 1,
-      )?.id,
-      'verse-note',
-    );
-    expect(
-      repository.findByVerse(
-        translationId: 'web',
-        bookId: 'psa',
-        chapter: 23,
-        verse: 1,
-      ),
-      isNull,
-    );
-    expect(
-      repository.findByVerse(
-        translationId: 'ccl',
-        bookId: 'jhn',
-        chapter: 1,
-        verse: 1,
-      ),
-      isNull,
-    );
-  });
+      );
+      await repository.save(
+        Note(
+          id: 'verse-note',
+          title: 'Psalm 23:1',
+          body: 'The Lord is my shepherd.',
+          deltaJson: jsonEncode([
+            {'insert': 'The Lord is my shepherd.\n'},
+          ]),
+          source: source,
+          updatedAt: DateTime(2026, 3, 2),
+          isPinned: false,
+        ),
+      );
+
+      expect(
+        repository
+            .findByVerse(
+              translationId: 'ccl',
+              bookId: 'psa',
+              chapter: 23,
+              verse: 1,
+            )
+            ?.id,
+        'verse-note',
+      );
+      expect(
+        repository.findByVerse(
+          translationId: 'web',
+          bookId: 'psa',
+          chapter: 23,
+          verse: 1,
+        ),
+        isNull,
+      );
+      expect(
+        repository.findByVerse(
+          translationId: 'ccl',
+          bookId: 'jhn',
+          chapter: 1,
+          verse: 1,
+        ),
+        isNull,
+      );
+    },
+  );
 
   test('pin state and deletion persist', () async {
     final preferences = await SharedPreferences.getInstance();

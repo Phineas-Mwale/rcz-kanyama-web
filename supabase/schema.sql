@@ -4,7 +4,7 @@ create table if not exists public.members (
   phone text check (phone ~ '^0[0-9]{9}$'),
   section text not null check (section in (
     'A1','A2','A3','B1','B2','B3','C1','C2',
-    'C3','D1','D2','D3','E1','E2','F1','F2','F3'
+    'D1','D2','D3','E1','E2','F1','F2','F3'
   )),
   registered_at timestamptz not null default now(),
   app_version text not null default '1.0.0'

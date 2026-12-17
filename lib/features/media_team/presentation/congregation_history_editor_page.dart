@@ -5,6 +5,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:uuid/uuid.dart';
 
+import '../../../core/app_error.dart';
 import '../../../theme/app_theme.dart';
 import '../../congregation_history/data/congregation_history_repository.dart';
 import '../../congregation_history/domain/congregation_history_models.dart';
@@ -356,7 +357,7 @@ class _CongregationHistoryEditorPageState
       if (!mounted) return;
       _dirty = false;
       Navigator.of(context).pop(true);
-    } catch (error) {
+    } catch (error, stackTrace) {
       // Do not leave newly uploaded files behind when no database row
       // references them. Once an existing record has been updated, the new
       // cover path is already stored, so the files must stay.
@@ -381,8 +382,8 @@ class _CongregationHistoryEditorPageState
       }
       if (!mounted) return;
       setState(() => _saving = false);
-      debugPrint('History entry save failed: ${_errorDetails(error)}');
-      _message(_friendlySaveError(error));
+      logAppError('Save archive record', error, stackTrace);
+      _message(friendlyErrorMessage(error));
       return;
     } finally {
       if (mounted && _saving) setState(() => _saving = false);
@@ -456,63 +457,6 @@ class _CongregationHistoryEditorPageState
       setState(() => _dirty = false);
       Navigator.of(context).pop();
     }
-  }
-
-  String _friendlySaveError(Object error) {
-    if (error is PostgrestException) {
-      final message = error.message.toLowerCase();
-      if (error.code == '42703' ||
-          message.contains('does not exist') ||
-          message.contains('column')) {
-        return 'The archive database is out of date. Ask the church administrator to run the corrective migration, then try again.';
-      }
-      if (error.code == 'PGRST205' ||
-          error.code == 'PGRST202' ||
-          message.contains('schema cache') ||
-          message.contains('could not find the table') ||
-          message.contains('could not find the function')) {
-        return 'The archive is not configured in Supabase yet. Ask the church administrator to run the corrective migration.';
-      }
-      if (error.code == '42501' ||
-          message.contains('permission') ||
-          message.contains('row-level security')) {
-        return 'This account is not an active Media Team member. Ask a church administrator to activate it.';
-      }
-      if (error.code == '23502') {
-        return 'A required field is missing. Add a title and try again.';
-      }
-      if (error.code == '23503') {
-        return 'The record references data that no longer exists. Refresh and try again.';
-      }
-      final trimmed = error.message.trim();
-      if (trimmed.isNotEmpty) {
-        return 'The record could not be saved: $trimmed';
-      }
-    }
-    if (error is StorageException) {
-      final message = error.message.toLowerCase();
-      if (message.contains('bucket') || message.contains('not found')) {
-        return 'The church-history storage bucket is missing. Ask the church administrator to run the corrective migration.';
-      }
-      final trimmed = error.message.trim();
-      if (trimmed.isNotEmpty) {
-        return 'A photograph could not be uploaded: $trimmed';
-      }
-      return 'A photograph could not be uploaded. Check your connection and available storage, then try again.';
-    }
-    return 'The record could not be saved. Check your internet connection and try again.';
-  }
-
-  String _errorDetails(Object error) {
-    if (error is PostgrestException) {
-      return 'PostgrestException(code=${error.code}, message=${error.message}, '
-          'details=${error.details}, hint=${error.hint})';
-    }
-    if (error is StorageException) {
-      return 'StorageException(statusCode=${error.statusCode}, '
-          'error=${error.error}, message=${error.message})';
-    }
-    return '${error.runtimeType}: $error';
   }
 
   void _message(String message) {
